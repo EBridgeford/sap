@@ -1,0 +1,19 @@
+{
+  "name": "opencode-plugin-sap",
+  "version": "0.1.0",
+  "private": true,
+  "description": "opencode worktree strategy that creates checkouts with git-sap",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "strategy.ts",
+    "README.md"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "license": "MIT"
+}
