@@ -9,6 +9,7 @@ git sap — Copy-on-write Git worktrees for Linux (btrfs, XFS and other reflink 
   git sap remove [--force] <path>
   git sap warm <branch>            # opt in: keep one spare for a local branch
   git sap cool                     # remove Sap's hook and unused spare
+  git sap dedupe [<worktree> [<donor>]]  # share unchanged files with a donor worktree
 
   git sap new -b feature/auth     # creates ../<repo>-feature-auth
   git sap new ../login fix/login  # checks out the existing fix/login branch
@@ -26,6 +27,7 @@ and adds a local Git hook to refresh it when main changes.
   SAP_PROFILE=1   Show timings.
   SAP_NO_POOL=1   Skip prewarming for this command.
   SAP_NO_CLONE=1  Always use Git.
+  SAP_NO_DEDUPE=1 Skip sharing the files Git wrote after a fallback.
 
 """
 
@@ -133,6 +135,13 @@ priv fn run() -> u8 needs { Checkout }
             fail Problem { why: "usage: git sap warm <branch> | git sap cool" }
         },
         "list" | "remove" => return worktree(words[0], args, false)?,
+        "dedupe" => {
+            if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+                std.sys.Stdio.write_out(HELP)?
+                return 0
+            }
+            return dedupe_command(args)?
+        },
         "new" | "add" => {},
         _ => {
             std.sys.Stdio.eprintln("sap: unknown command '${words[0]}'. Try git sap -h.")
@@ -160,7 +169,21 @@ priv fn run() -> u8 needs { Checkout }
     } else {
         trace("git worktree add (unsupported option or argument form, such as --track, --guess-remote, -B or --orphan)")
     }
-    worktree("add", args, false)?
+    delegate(args)?
+}
+
+// Git writes every file on this path. Afterwards, share the new checkout's
+// unchanged files with the worktree this command ran from.
+priv fn delegate(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
+    let before: Option<Vec<str>> = if enabled("SAP_NO_DEDUPE") { Option.None } else { known_worktrees() }
+    let status = worktree("add", args, false)?
+    if status == 0 {
+        match move before {
+            .Some(paths) => share_added(paths),
+            .None => {},
+        }
+    }
+    status
 }
 
 pub fn main() -> u8 {

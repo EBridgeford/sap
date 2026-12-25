@@ -20,6 +20,17 @@ For sharing, choose a **new folder on the same APFS volume**. Sap resolves the s
 
 To see how many files Sap cloned or why it used Git, run `SAP_TRACE=1 git sap new --detach ../scratch`.
 
+### Sharing after Git writes the checkout
+
+When `new` hands the checkout to Git, Git writes every file. On Linux, Sap then runs `git sap dedupe` on the new worktree with the worktree `new` ran from as the donor. For each tracked regular file (mode 100644 or 100755 at stage 0) that exists in the donor with the same size, it calls `FIDEDUPERANGE`. The kernel compares the bytes and shares extents only where they match, so Sap hashes nothing and changes no file contents. Symlinks and gitlinks are never visited. Files that Git converted, or that differ from the donor, stay separate. Dedupe changes neither the donor's nor the new file's timestamps, so Git's index stays valid and no refresh is needed. A failing dedupe only prints a message. `new` still succeeds. Set `SAP_NO_DEDUPE=1` to skip it.
+
+```sh
+git sap dedupe ../login               # donor: the main worktree
+git sap dedupe ../login ../orchard    # explicit worktree and donor
+```
+
+The command prints `N files shared, B bytes, M differ, K skipped`. `differ` counts files whose bytes did not match. `skipped` counts files the filesystem refused, or files with different sizes or no donor.
+
 ## Prewarming
 
 **Prewarming trades CPU time and disk space for a shorter wait at `git sap new`.** It’s off by default. Ordinary use creates no pool, installs no hook and starts no refill worker.
@@ -62,6 +73,7 @@ Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-wr
 
 - **Git compatibility.** Sap [delegates unsupported checkouts to Git](#when-sap-uses-git). When Sap handles the checkout itself, it omits the initial reset reflog entry and `ORIG_HEAD`.
 - **Directory cloning.** Apple’s `clonefile(2)` manual discourages directory cloning. Sap limits it to checked flat directories, clones individual files when a directory is ineligible and abandons the stage if the copied directory fails validation. Set `SAP_NO_BULK=1` to disable directory cloning and bypass the pool.
+- **Dedupe after Git.** The kernel checks every shared range byte for byte before it shares it. Sap uses `FIDEDUPERANGE` only after a Git fallback on Linux, and `SAP_NO_DEDUPE=1` turns it off.
 - **Blob verification.** CommonCrypto calculates standard Git blob IDs for SHA-1 and SHA-256 repositories. It lacks Git’s optional SHA1DC collision detection. Set `SAP_NO_CLONE=1` to let Git handle the entire checkout.
 
 ### If creation stops
@@ -80,6 +92,7 @@ SAP_PROFILE=1 git sap new -b timings     # elapsed microseconds per foreground p
 SAP_NO_POOL=1 git sap new -b fresh       # do all preparation in the foreground
 SAP_NO_BULK=1 git sap new -b files       # clone files individually
 SAP_NO_CLONE=1 git sap new -b plain      # use Git for the entire checkout
+SAP_NO_DEDUPE=1 SAP_TRACE=1 git sap new --detach ../plain-git  # Git writes everything, no sharing
 ```
 
 The [timer](../profile.blood) uses a monotonic clock and writes to stderr. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.

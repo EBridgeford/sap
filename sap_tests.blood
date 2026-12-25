@@ -179,3 +179,25 @@ test "exclusive publish never replaces a competing file or symlink" {
         assert std.sys.Fs.read_text(dest)? == "verified"
     }
 }
+
+test "dedupe shares identical bytes only and never changes contents" {
+    provide { std.sys.Host, std.os.Libc, Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-dedupe-")?
+        defer tmp.close()?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$base/a", "shared bytes\n")?
+        std.sys.write_text("$base/b", "shared bytes\n")?
+        std.sys.write_text("$base/c", "other bytez\n")?
+        let zero = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+        let fresh = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+        // Filesystems without FIDEDUPERANGE skip the file; btrfs shares it.
+        let same = share_file("$base/a", "$base/b", mut zero)
+        assert same.differ == 0
+        assert same.shared + same.skipped == 1
+        let diff = share_file("$base/a", "$base/c", mut fresh)
+        assert diff.shared == 0
+        assert diff.bytes == 0
+        assert std.sys.Fs.read_text("$base/b")? == "shared bytes\n"
+        assert std.sys.Fs.read_text("$base/c")? == "other bytez\n"
+    }
+}
