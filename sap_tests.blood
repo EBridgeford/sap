@@ -1,16 +1,49 @@
 namespace sap
 
-test "recognize only supported HEAD checkouts" {
+priv fn parsed(args: Vec<str>) -> Request {
+    request(args) ?? Request { path: "", infer_branch: false, start: "", existing_branch: false }
+}
+
+test "recognize the fast path's forms and start points" {
+    let branch = parsed(["-b", "feature/auth", "../wt", "HEAD~2"])
+    assert branch.path == "../wt"
+    assert branch.start == "HEAD~2"
+    assert !branch.existing_branch
+    assert !branch.infer_branch
+    let detached = parsed(["--detach", "../wt", "origin/main"])
+    assert detached.path == "../wt"
+    assert detached.start == "origin/main"
+    assert !detached.existing_branch
+    let plain = parsed(["-d", "../wt"])
+    assert plain.start == "HEAD"
+    assert plain.path == "../wt"
+    let existing = parsed(["../wt", "fix/login"])
+    assert existing.existing_branch
+    assert existing.start == "fix/login"
+    let inferred = parsed(["../wt"])
+    assert inferred.infer_branch
+    assert inferred.start == "HEAD"
     assert request(["-b", "feature/auth", "../wt", "HEAD"]).is_some()
     assert request(["--detach", "../wt"]).is_some()
     assert request(["../wt", "HEAD"]).is_some()
-    assert request(["../wt"]) is .Some(Request { infer_branch: true, .. })
+    assert sibling("/tmp/my repo", "feature/auth") == "/tmp/my repo-feature-auth"
+}
+
+test "leave Git's own forms and malformed arguments to Git" {
     assert request(["--no-checkout", "../wt"]).is_none()
     assert request(["-b", "bad"]).is_none()
-    assert request(["../wt", "HEAD~1"]).is_none()
+    assert request(["-b", "", "../wt"]).is_none()
+    assert request(["-b", "x", "--track", "../wt"]).is_none()
+    assert request(["-b", "x", "../wt", "HEAD", "extra"]).is_none()
+    assert request(["-b", "x", "../wt", "--guess-remote"]).is_none()
     assert request(["-B", "danger", "../wt"]).is_none()
+    assert request(["--orphan", "x", "../wt"]).is_none()
+    assert request(["--detach", "", "HEAD"]).is_none()
+    assert request(["--detach", "../wt", "--orphan"]).is_none()
+    assert request(["../wt", "--guess-remote"]).is_none()
+    assert request(["../wt", ""]).is_none()
+    assert request(["../wt", "a", "b"]).is_none()
     assert request(["--", "-odd"]).is_none()
-    assert sibling("/tmp/my repo", "feature/auth") == "/tmp/my repo-feature-auth"
 }
 
 test "v2 index keeps embedded tabs and newlines" {

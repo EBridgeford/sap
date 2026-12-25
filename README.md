@@ -60,7 +60,7 @@ Add `~/.local/bin` to your shell’s `PATH` to use `git-sap` in new terminals. T
 
 `git sap add` is an alias for `new`. Each checkout is an ordinary Git worktree. Git handles `list` and `remove`, including its usual checks for uncommitted changes.
 
-**For file sharing**, let Sap create a new folder on the same APFS volume. Omit the start point or use `HEAD`. If you start from a branch name or commit ID, Sap [uses `git worktree add`](docs/development.md#when-sap-uses-git).
+**For file sharing**, let Sap create a new folder on the same APFS volume. Any start point works: a local branch name is checked out, and other revisions are detached at their commit. Sap [uses `git worktree add`](docs/development.md#when-sap-uses-git) for remote-branch guesses (`--track`, `--guess-remote`), `-B`, `--orphan` and names Git cannot resolve uniquely.
 
 **[Prewarming](docs/development.md#prewarming) is off by default.** With Git 2.54 or later, `git sap warm main` installs a local Git hook to keep one spare checkout of `main` ready. `git sap cool` removes the hook and spare.
 
