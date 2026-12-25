@@ -1,5 +1,5 @@
 > [!CAUTION]
-> **This is an untested fork for my own use. Nobody should ever use this.** It’s a Linux port of [rtzll/sap](https://github.com/rtzll/sap) that I bent until it fit one machine. It has no releases, no support and no promises. It will happily eat your worktrees, and I’ll be too busy to notice. If you want Sap, use [the real one](https://github.com/rtzll/sap). All the good ideas below are Christian Rotzoll’s; the bugs are mine.
+> **This is a personal fork for my own use. Nobody else should ever use this.** It’s a Linux port of [rtzll/sap](https://github.com/rtzll/sap) that I bent until it fit one machine. It has a Linux test suite, which proves it works on exactly that machine. It has no releases, no support and no promises. It will happily eat your worktrees, and I’ll be too busy to notice. If you want Sap, use [the real one](https://github.com/rtzll/sap). All the good ideas below are Christian Rotzoll’s; the bugs are mine.
 
 # Sap
 
