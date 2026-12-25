@@ -1,11 +1,12 @@
-.DS_Store
 .blood/
-*.exe
 *.dll
-*.pdb
-*.lib
+.DS_Store
+*.exe
 *.exp
+/git-sap
+git-sap
+*.lib
 *.o
 *.obj
-/git-sap
+*.pdb
 __pycache__/

@@ -101,8 +101,13 @@ priv fn inspect(dir: str) -> Repo
     }
 }
 
+// `dir` (index, markers) lives in the Git admin directory, next to where the
+// index is installed. `tree` lives in `outer`, beside the destination, because
+// rename(2) cannot cross btrfs subvolumes: ~/.nosnap and the repository are
+// often different subvolumes on one filesystem, which reflinks can cross.
 priv struct Stage {
     dir: str,
+    outer: str,
     tree: str,
     index: str,
     admin: str,

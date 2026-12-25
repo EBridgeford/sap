@@ -2,7 +2,7 @@ namespace sap
 
 priv bundle Checkout = {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    Darwin, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
+    Linux, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
 }
 
 @derive(Copy)
@@ -80,11 +80,10 @@ priv fn preflight(req: Request) -> (Repo, Warming)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let (repo, warming) = source()?
     if std.sys.Fs.exists(req.path)? { fail Problem { why: "destination exists" } }
+    // No st_dev comparison: btrfs gives every subvolume its own st_dev, yet
+    // FICLONE works across them. A real cross-filesystem destination fails
+    // the first reflink with EXDEV and the whole request goes to Git.
     let destination = std.sys.Fs.resolve(req.path)?
-    let parent = std.path.parent(destination) ?? "/"
-    if std.sys.Fs.stat(parent)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
-        fail Problem { why: "destination on another volume" }
-    }
     if req.infer_branch {
         let name = std.path.file_name(destination) ?? ""
         let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
@@ -93,11 +92,21 @@ priv fn preflight(req: Request) -> (Repo, Warming)
     (repo, warming)
 }
 
-priv fn scratch(repo: Repo) -> Stage needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn scratch(repo: Repo, dest: str) -> Stage needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed("sap")
     let dir = "${repo.admin}/sap-stage-$pid-$nonce"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
-    stage_at(repo, dir)
+    let stage = stage_at(repo, dir)
+    let outer = "${std.path.parent(dest) ?? "/"}/.sap-stage-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(outer, 0o700) catch {
+        e => {
+            discard(stage)
+            fail e
+        },
+    }
+    stage.tree = "$outer/tree"
+    stage.outer = outer
+    stage
 }
 
 priv fn stage_at(repo: Repo, dir: str) -> Stage needs { std.sys.Env } {
@@ -106,12 +115,15 @@ priv fn stage_at(repo: Repo, dir: str) -> Stage needs { std.sys.Env } {
         if key != "GIT_INDEX_FILE" { env.push("$key=$value") }
     }
     env.push("GIT_INDEX_FILE=$dir/index")
-    Stage { dir: dir.clone(), tree: "$dir/tree", index: "$dir/index", admin: repo.admin.clone(), env }
+    Stage { dir: dir.clone(), outer: "", tree: "$dir/tree", index: "$dir/index", admin: repo.admin.clone(), env }
 }
 
 priv fn discard(stage: Stage) needs { std.sys.Fs, std.sys.Stdio } {
-    std.sys.Fs.remove_tree(stage.dir) catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained ${stage.dir}: ${kind.message()}"),
+    for dir in [stage.dir.clone(), stage.outer.clone()] {
+        if dir.is_empty() { continue }
+        std.sys.Fs.remove_tree(dir) catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained $dir: ${kind.message()}"),
+        }
     }
 }
 
@@ -134,7 +146,7 @@ priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio
 // From registration onward we never delegate, reset, or remove a worktree.
 // Check the actual linked checkout and claim its index lock before publishing.
 priv fn install(repo: Repo, stage: Stage, dest: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Linux } fails { std.sys.IoError, Problem } {
     let target = inspect(dest)?
     let admin_parent = std.path.parent(target.admin) ?? ""
     if target.root != dest || target.common != repo.common || target.admin == repo.admin
@@ -168,7 +180,7 @@ priv fn install(repo: Repo, stage: Stage, dest: str)
 }
 
 priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, counts: Counts, mut timings: Timer)
-    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys }
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Linux }
     fails { std.sys.IoError, Problem } {
     let status = worktree("add", args, true)?
     mark(mut timings, "register")
@@ -182,7 +194,7 @@ priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, counts: 
     install(repo, stage, dest)?
     discard(stage)
     mark(mut timings, "install")
-    trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in flat directories)")
+    trace("reflink: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git")
     0
 }
 
@@ -193,7 +205,7 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
     let (repo, warming) = preflight(req)?
     let dest = std.sys.Fs.resolve(req.path)?
     let watched = matching_branch(repo, warming)
-    let stage = scratch(repo)?
+    let stage = scratch(repo, dest)?
     mark(mut timings, "preflight")
     let counts = try {
         let spare: Option<(Stage, Counts)> = if watched.is_empty() { .None } else { take_spare(repo, stage, mut timings) }

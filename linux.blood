@@ -1,0 +1,65 @@
+namespace sap
+
+// Linux replacements for Darwin's fclonefileat, renamex_np and
+// O_NOFOLLOW_ANY. glibc exposes all three through ordinary C entry points:
+// FICLONE through ioctl, renameat2, and openat2 through syscall(2).
+priv shareable extern service Linux {
+    fn clone_range(dest: i32, request: u64, src: i32) -> i32
+        fails { std.os.Errno } = "ioctl";
+    fn rename2(old_dir: i32, @ptr old: [u8], new_dir: i32, @ptr new: [u8], flags: u32) -> i32
+        fails { std.os.Errno } = "renameat2";
+    fn openat2(nr: i64, dir: i32, @ptr path: [u8], @ptr how: [u64], size: u64) -> i64
+        fails { std.os.Errno } = "syscall";
+}
+
+// NUL-terminated copy for `const char *`. Git paths never contain NUL.
+priv fn c_path(path: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(path)
+    bytes.push_byte(0)
+    bytes
+}
+
+priv const FICLONE: u64 = 0x40049409
+priv const RENAME_NOREPLACE: u32 = 1
+priv const RESOLVE_NO_SYMLINKS: u64 = 4
+priv const SYS_OPENAT2: i64 = 437
+
+// Kernel-enforced: no component of `path` may be a symlink, like Darwin's
+// O_NOFOLLOW_ANY. A donor replaced by a symlink anywhere on its path fails.
+// `mode` only applies with O_CREAT; verify_clone sets the final permissions.
+priv fn open_strict(path: str, flags: i32, mode: u64) -> std.os.Fd needs { Linux } fails { std.os.Errno } {
+    let how: [u64; 3] = [(flags | std.os.O_CLOEXEC).to_u64(), mode, RESOLVE_NO_SYMLINKS]
+    let raw = Linux.openat2(SYS_OPENAT2, std.os.AT_FDCWD, c_path(path), how, 24)?
+    std.os.from_raw(raw.to_i32())
+}
+
+// Open the donor once, inspect that descriptor, and share its extents into a
+// new file. FICLONE creates no xattrs on the destination, so unlike APFS
+// clonefile there is no Finder metadata or quarantine to screen out: the new
+// file is as bare as one Git writes. A donor that cannot be opened is left to
+// Git. A failed reflink (EXDEV, EOPNOTSUPP) abandons the fast path.
+priv fn clone_file(from: str, to: str)
+    -> bool needs { Linux, std.os.Libc } fails { Problem } {
+    let opened = try open_strict(from, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)
+    let .Ok(fd) = move opened else { return false }
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat() catch { std.os.Errno { .. } => return false }
+    if !(std.sys.stat_meta(stat).kind is .File) { return false }
+    let made = try open_strict(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)
+    let .Ok(out) = move made else { fail Problem { why: "cannot create clone: $to" } }
+    defer std.os.close_quiet(move out)
+    let _ = Linux.clone_range(out.borrow().raw_fd(), FICLONE, fd.borrow().raw_fd()) catch {
+        std.os.Errno { code } => {
+            std.os.unlink_quiet(to)
+            fail Problem { why: "reflink failed (errno $code)" }
+        },
+    }
+    true
+}
+
+priv fn publish(from: str, to: str) needs { Linux } fails { Problem } {
+    let _ = Linux.rename2(std.os.AT_FDCWD, c_path(from), std.os.AT_FDCWD, c_path(to), RENAME_NOREPLACE) catch {
+        std.os.Errno { code } => fail Problem { why: "cannot install $to exclusively (errno $code)" },
+    }
+}

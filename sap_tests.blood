@@ -68,7 +68,7 @@ test "only a configured Sap ref hook can enable prewarming" {
 
 test "private Git commands never use the source index" {
     let stage = Stage {
-        dir: "/tmp/s", tree: "/tmp/s/tree", index: "/tmp/s/index", admin: "/r/.git",
+        dir: "/tmp/s", outer: "", tree: "/tmp/s/tree", index: "/tmp/s/index", admin: "/r/.git",
         env: ["GIT_INDEX_FILE=/tmp/s/index"],
     }
     let cmd = staged(stage, ["read-tree", "HEAD"])
@@ -80,7 +80,7 @@ test "private Git commands never use the source index" {
 }
 
 test "Git blob IDs include the header and exact byte length" {
-    provide { std.sys.Host, std.os.Libc, Darwin } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-blob-")?
         defer tmp.close()?
         let file = tmp.join("blob")?
@@ -106,7 +106,7 @@ test "Git blob IDs include the header and exact byte length" {
 }
 
 test "keep Git's text check when CR and LF straddle read buffers" {
-    provide { std.sys.Host, std.os.Libc, Darwin } {
+    provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sap-text-")?
         defer tmp.close()?
         let file = tmp.join("blob")?
@@ -126,20 +126,8 @@ test "keep Git's text check when CR and LF straddle read buffers" {
     }
 }
 
-test "a bulk clone requires exactly the expected regular files" {
-    let names: Set<str> = Set.new()
-    let _ = names.insert("only")
-    let file = std.sys.DirEntry { name: "only", kind: .File }
-    assert exact_files(names, [file.clone()])
-    assert !exact_files(names, [])
-    assert !exact_files(names, [file, std.sys.DirEntry { name: "extra", kind: .File }])
-    assert !exact_files(names, [std.sys.DirEntry { name: "other", kind: .File }])
-    assert !exact_files(names, [std.sys.DirEntry { name: "only", kind: .Symlink }])
-    assert !exact_files(names, [std.sys.DirEntry { name: "only", kind: .Dir }])
-}
-
 test "exclusive publish never replaces a competing file or symlink" {
-    provide { std.sys.Host, std.sys.FsSys } {
+    provide { std.sys.Host, Linux } {
         let tmp = std.r#test.TempDir.with_prefix("sap-rename-")?
         defer tmp.close()?
         let base = std.sys.Fs.resolve(tmp.path())?

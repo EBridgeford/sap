@@ -61,7 +61,7 @@ priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
 }
 
 // Cache the stat fields only for a verified, unchanged clone. File type and
-// permissions at offset 24 stay as Git wrote them. Darwin has 64-bit inodes;
+// permissions at offset 24 stay as Git wrote them. Linux and Darwin have 64-bit inodes;
 // Git stores the low 32 bits. A size of zero for a large file is reserved.
 priv fn cache_stat(mut index: std.bytes.Bytes, offset: u64, stat: std.sys.CStat) {
     let c = std.sys.stat_ctime(stat)

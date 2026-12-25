@@ -46,17 +46,15 @@ priv struct Clone {
 }
 
 priv fn verify_clone(job: Job, dest: str, oid: [u8], mode: u16, mut buffer: std.bytes.Bytes)
-    -> Option<Clone> needs { Darwin, std.os.Libc } fails { Problem, std.os.Errno } {
-    let fd = std.os.open(dest, O_NOFOLLOW_ANY | std.os.O_NONBLOCK, 0)?
+    -> Option<Clone> needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
+    let fd = open_strict(dest, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
     defer std.os.close_quiet(move fd)
     let stat = fd.fstat()?
     let meta = std.sys.stat_meta(stat)
     if !(meta.kind is .File) || std.sys.stat_flags(stat) != 0 {
         fail Problem { why: "unexpected clone metadata: $dest" }
     }
-    let blob = if plain(fd.borrow().raw_fd()) {
-        verify_blob(fd, meta.len, oid, job.text, mut buffer)?
-    } else { Blob.Mismatch }
+    let blob = verify_blob(fd, meta.len, oid, job.text, mut buffer)?
     if blob is .Mismatch {
         std.os.unlink(dest)?
         return .None
@@ -75,7 +73,7 @@ priv fn verify_clone(job: Job, dest: str, oid: [u8], mode: u16, mut buffer: std.
 // touches the index; every worker has its own bounded scratch space.
 priv fn batch(repo: Repo, stage: Stage, entries: Vec<Entry>, index: [u8], ids: Vec<Job>, mask: u16,
               cursor: std.sync.Atomic<u64>, profile: bool)
-    -> Vec<Clone> needs { std.os.Libc, Darwin, std.sys.FsSys, std.sys.Stdio }
+    -> Vec<Clone> needs { std.os.Libc, Linux, std.sys.Stdio }
     fails { Problem, std.os.Errno } {
     let clock = timer(profile)
     let cloning: u64 = 0
@@ -134,7 +132,7 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
     let attrs = attributes(stage, entries)?
     let policy = conversions(attrs)?
     mark(mut timings, "attributes")
-    let ids = plan(repo, stage, entries, policy, mask, !enabled("SAP_NO_BULK"))?
+    let ids = plan(stage, entries, policy)?
     let workers = std.num.min(std.tasks.Tasks.width(), 8)
     check_signal(watcher)?
     mark(mut timings, "plan")

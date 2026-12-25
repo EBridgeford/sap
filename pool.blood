@@ -100,7 +100,7 @@ priv fn replenish(watched: str) needs { std.sys.Env, std.sys.Process, std.sys.St
 
 // Only writers use building-*/retired. Rename a stale slot out of the
 // reader's reach before removing it. Also reclaim the old multi-slot layout.
-priv fn prune(root: str, keep: str) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc }
+priv fn prune(root: str, keep: str) needs { std.sys.Fs, Linux, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let retired = "$root/retired"
     for entry in std.sys.Fs.list(root)? {
