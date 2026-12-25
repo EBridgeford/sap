@@ -55,6 +55,14 @@ priv fn clone_file(from: str, to: str)
             fail Problem { why: "reflink failed (errno $code)" }
         },
     }
+    // Keep the donor's timestamps, as `cp -p` would. A clone stamped "now"
+    // shares the second of the index Git writes next, so Git would treat every
+    // entry as racily clean and rehash the whole tree in update-index and again
+    // in the first status. verify_clone still hashes every byte against HEAD.
+    let times = std.os.FileTimes { access: std.sys.stat_atime(stat), modified: std.sys.stat_mtime(stat) }
+    std.os.futimens(out.borrow().raw_fd(), times) catch {
+        std.os.Errno { code } => fail Problem { why: "cannot set clone times (errno $code)" },
+    }
     true
 }
 
