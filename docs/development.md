@@ -88,13 +88,14 @@ Set `BLOOD_THREADS=1`, `4` or `8` before `git sap new` or `python3 bench.py` to 
 
 ## Test
 
-From `sap/`, run `make test` on APFS with Python 3.11 or later and Git with named hook support. This checks and lints the package, runs the Blood tests, builds the release executable and runs the Git/APFS tests. The Python scripts use only the standard library.
+From `sap/` on Linux, run `make test`. It checks and lints the package, runs the Blood tests, builds the release executable and runs the Git integration tests with Python 3.11 or later. The Python scripts use only the standard library, and `make test` installs nothing.
 
-The first build needs network access to fetch Blood’s `verify` package. Both `make` and `make test` run `blood pkg fetch` for you. If you use `blood check` or `blood test` directly, run `blood pkg fetch` once in a fresh checkout.
+The integration tests create their repositories under `$TMPDIR` (default `/tmp`). That directory must be on btrfs or another filesystem with reflinks, and the sharing assertions fail elsewhere. Set `TMPDIR` to a btrfs subvolume if `/tmp` is not one. Sharing is checked per file with the `FIEMAP` ioctl: a cloned file's extents carry `FIEMAP_EXTENT_SHARED`, and a file Git wrote shares no extent.
 
 - [Blood tests](../sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall.
 - The [finite model](../lifecycle_tests.blood) explores a racing writer, cleanup and failed installation for one destination entry. Replacing exclusive rename with ordinary rename must produce a counterexample.
-- [Integration tests](../test_sap.py) exercise the release executable against real Git repositories, including both object formats, dirty checkouts, conversions, interrupts, competing claims and damaged spares.
+- [Integration tests](../test_sap.py) run the release executable against real Git repositories, covering dirty checkouts, conversions, interrupts, competing claims and damaged donors. The Linux tests also check a donor behind a symlinked ancestor (Git writes it), clone modification times, a clean `git status` after `new` without rehashing, a destination on another btrfs subvolume under `~/.nosnap` (skipped when unavailable) and a `/dev/shm` destination that falls back to Git (skipped unless `/dev/shm` is tmpfs).
+- Prewarming is not supported on Linux. `git sap warm` refuses with "prewarming is not supported on Linux yet", and the prewarming tests are skipped with that reason.
 
 ### Try different command sequences with Tear
 

@@ -10,6 +10,9 @@ build: deps
 deps:
 	blood pkg fetch
 
+# The Python integration tests make scratch repositories under $(TMPDIR) (default /tmp)
+# and need reflinks there: btrfs, or XFS with reflink. Set TMPDIR to such a
+# filesystem if /tmp is not one. Prewarming tests are skipped on Linux.
 test: deps
 	blood check
 	blood lint sap

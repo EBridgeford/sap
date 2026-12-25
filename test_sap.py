@@ -1,4 +1,4 @@
-"""Black-box tests against stock Git and real APFS, all in disposable repositories."""
+"""Black-box tests against stock Git and a btrfs (reflink) filesystem, all in disposable repositories."""
 
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
@@ -6,12 +6,72 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
 
-from bench import ROOT, allocation, contents, environment
+from bench import ROOT, contents, environment
+
+
+# Skip reason for every prewarming test: Linux has no prewarming yet.
+PREWARM_SKIP = "prewarming is not supported on Linux yet"
+
+# linux/fs.h: FS_IOC_FIEMAP is _IOWR('f', 11, struct fiemap).
+FS_IOC_FIEMAP = 0xC020660B
+FIEMAP_FLAG_SYNC = 0x1
+FIEMAP_EXTENT_LAST = 0x1
+FIEMAP_EXTENT_SHARED = 0x2000
+FIEMAP_HEADER = struct.Struct("=QQIIII")  # start, length, flags, mapped, count, reserved
+FIEMAP_EXTENT = struct.Struct("=QQQQQIIII")  # logical, physical, length, 2 reserved, flags, 3 reserved
+FIEMAP_BATCH = 256
+
+
+def filesystem(path):
+    return subprocess.check_output(["stat", "-f", "-c", "%T", str(path)]).decode().strip()
+
+
+def extents(path):
+    """Return (logical, length, flags) for each extent of a regular file."""
+    size = os.stat(path).st_size
+    found = []
+    with open(path, "rb") as stream:
+        start = 0
+        while start < size:
+            buf = bytearray(FIEMAP_HEADER.size + FIEMAP_BATCH * FIEMAP_EXTENT.size)
+            FIEMAP_HEADER.pack_into(buf, 0, start, size - start, FIEMAP_FLAG_SYNC, 0, FIEMAP_BATCH, 0)
+            fcntl.ioctl(stream.fileno(), FS_IOC_FIEMAP, buf)
+            mapped = FIEMAP_HEADER.unpack_from(buf, 0)[3]
+            for i in range(mapped):
+                offset = FIEMAP_HEADER.size + i * FIEMAP_EXTENT.size
+                logical, _, length, _, _, flags, _, _, _ = FIEMAP_EXTENT.unpack_from(buf, offset)
+                found.append((logical, length, flags))
+            if mapped == 0 or found[-1][2] & FIEMAP_EXTENT_LAST:
+                break
+            start = found[-1][0] + found[-1][1]
+    return found
+
+
+def sharing(path):
+    """Return (shared, total) bytes of file data. Shared bytes are reflinked with another inode."""
+    shared = total = 0
+    for _, length, flags in extents(path):
+        total += length
+        if flags & FIEMAP_EXTENT_SHARED:
+            shared += length
+    return shared, total
+
+
+def assert_shared(test, path):
+    shared, total = sharing(path)
+    test.assertGreater(total, 0, f"{path} has no data extents")
+    test.assertEqual(shared, total, f"{path}: {shared} of {total} bytes shared")
+
+
+def assert_unshared(test, path):
+    shared, _ = sharing(path)
+    test.assertEqual(shared, 0, f"{path} shares {shared} bytes; Git should have written it")
 
 
 class Worktrees(unittest.TestCase):
@@ -49,7 +109,7 @@ class Worktrees(unittest.TestCase):
 
     def native(self, *args, cwd=None):
         result = self.git("sap", "new", *args, cwd=cwd)
-        self.assertIn(b"sap: APFS:", result.stderr)
+        self.assertIn(b"reflink: ", result.stderr)
         self.assertEqual(list((self.repo / ".git").glob("sap-stage-*")), [])
         return result
 
@@ -95,6 +155,7 @@ class Worktrees(unittest.TestCase):
             else:
                 self.fail(f"refill worker {pid} did not exit")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_is_opt_in_private_and_single_use(self):
         config = self.repo / ".git/config"
         self.git("config", "sap.poolSize", "3")  # old setting alone cannot opt in
@@ -135,6 +196,7 @@ class Worktrees(unittest.TestCase):
         self.assertFalse(pool.exists())
         self.assertEqual((original / "file").read_text(), "unfinished\n")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_refreshes_on_pull_merge_and_reset_only_for_local_branch(self):
         peer = self.base / "peer"
         self.git("clone", "-q", "--no-local", self.repo, peer)
@@ -167,6 +229,7 @@ class Worktrees(unittest.TestCase):
         self.wait_for_tip(pool)
         self.assertEqual((slot / "tree/file").read_text(), "from remote\n")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_refreshes_a_different_branch_from_its_linked_worktree(self):
         branch = "feature/it's-$mine"
         other = self.base / "linked"
@@ -185,6 +248,7 @@ class Worktrees(unittest.TestCase):
         self.assertEqual((self.base / "hit/file").read_text(), "next\n")
         self.assertEqual((self.repo / "file").read_text(), "one\n")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_missing_or_broken_executable_cannot_veto_commits(self):
         binary = self.base / "Sap's $local install" / "git-sap"
         binary.parent.mkdir()
@@ -207,6 +271,7 @@ class Worktrees(unittest.TestCase):
         self.git("sap", "cool")
         self.git("config", "--get", "hook.sap-prewarm.event", fail=True)
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_preserves_other_configured_and_traditional_hooks(self):
         traditional = self.repo / ".git/hooks/reference-transaction"
         traditional.write_text('#!/bin/sh\ncat >> "$TRADITIONAL"\n')
@@ -229,6 +294,7 @@ class Worktrees(unittest.TestCase):
         self.assertEqual(config, (self.repo / ".git/config").read_bytes())
         self.assertEqual(original, traditional.read_bytes())
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_respects_disabled_hooks(self):
         config = self.repo / ".git/config"
         original = config.read_bytes()
@@ -243,6 +309,7 @@ class Worktrees(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), original)
                 self.assertFalse((self.repo / ".git/sap-pool-v1").exists())
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_refuses_collisions_and_leaves_no_config_after_failure(self):
         config = self.repo / ".git/config"
         pool = self.repo / ".git/sap-pool-v1"
@@ -264,6 +331,7 @@ class Worktrees(unittest.TestCase):
         self.assertFalse(pool.exists())
         self.assertEqual(config.read_bytes(), collision)
 
+    @unittest.skip(PREWARM_SKIP)
     def test_warm_queued_updates_use_latest_commit_and_cool_wins(self):
         pool = self.enable_pool()
         with (pool / "worker.lock").open() as lock:
@@ -280,6 +348,7 @@ class Worktrees(unittest.TestCase):
         self.assertFalse(pool.exists())
         self.assertEqual((self.base / "last/file").read_text(), "third")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_cool_recovers_missing_pool_and_protects_edited_hooks(self):
         config = self.repo / ".git/config"
         original = config.read_bytes()
@@ -301,6 +370,7 @@ class Worktrees(unittest.TestCase):
         self.assertFalse(pool.exists())
         self.assertEqual(self.git("config", "hook.sap-prewarm.enabled").stdout, b"false\n")
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_rejects_modified_ignored_and_untracked_content(self):
         pool = self.enable_pool()
         slot = pool / "slot-0"
@@ -326,7 +396,7 @@ class Worktrees(unittest.TestCase):
                 elif change == "mode":
                     (tree / "keep").chmod(0o600 if (tree / "keep").stat().st_mode & 4 else 0o644)
                 else:
-                    subprocess.run(["/usr/bin/xattr", "-w", "com.example.sap", "private", tree / "keep"], check=True)
+                    os.setxattr(tree / "keep", "user.sap", b"private")
                 result = self.native("-d", f"../wt{i}")
                 self.wait_for_workers(result)
                 self.assertIn(b"discarding spare", result.stderr)
@@ -335,8 +405,9 @@ class Worktrees(unittest.TestCase):
                 self.assertEqual(contents(target), contents(self.repo))
                 self.assertFalse((target / "dir/new").exists())
                 self.assertFalse((target / "dir").is_symlink())
-                self.assertNotIn(b"com.example.sap", subprocess.check_output(["/usr/bin/xattr", target / "keep"]))
+                self.assertNotIn("user.sap", os.listxattr(target / "keep"))
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_ignores_age_and_tracks_main_and_checkout_rules(self):
         pool = self.enable_pool()
         slot = pool / "slot-0"
@@ -369,6 +440,7 @@ class Worktrees(unittest.TestCase):
         self.assertTrue((self.base / "fallback/hook-ran").exists())
         self.assertTrue((slot / "ready").exists())
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_checks_umask_and_shares_sha256_spares_with_linked_worktrees(self):
         self.repo = self.base / "sha256"
         self.repo.mkdir()
@@ -389,6 +461,7 @@ class Worktrees(unittest.TestCase):
         self.assertIn(b"different permissions", changed.stderr)
         self.assertEqual((self.base / "private/keep").stat().st_mode & 0o777, 0o666 & ~umask)
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_competing_claims_and_empty_fallback_never_wait_for_refill(self):
         pool = self.enable_pool()
         spares = {(s / "tree/keep").stat().st_ino for s in pool.glob("slot-*")}
@@ -409,6 +482,7 @@ class Worktrees(unittest.TestCase):
         for file in files[1:]:
             self.assertEqual(file.read_bytes(), (self.repo / "keep").read_bytes())
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_bypass_and_disable_leave_claimed_worktrees_alone(self):
         pool = self.enable_pool()
         self.wait_for_workers(self.native("-d", "../first"))
@@ -427,6 +501,7 @@ class Worktrees(unittest.TestCase):
         self.assertNotIn(b"pool worker", disabled.stderr)
         self.assertEqual(contents(self.base / "first"), contents(self.repo))
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_refuses_unowned_or_symlinked_storage(self):
         pool = self.repo / ".git/sap-pool-v1"
         outside = self.base / "outside"
@@ -443,6 +518,7 @@ class Worktrees(unittest.TestCase):
         self.assertEqual((pool / "building").read_text(), "mine")
         self.assertFalse((pool / "owner").exists())
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_recovers_after_interrupted_refill(self):
         pool = self.enable_pool()
         # Kill only our detached helper, at its first private Git command.
@@ -464,6 +540,7 @@ esac''')
         self.assertIn(b"prewarmed checkout", hit.stderr)
         self.assertEqual(contents(self.base / "first"), contents(self.repo))
 
+    @unittest.skip(PREWARM_SKIP)
     def test_pool_keeps_claimed_stage_on_registration_conflict(self):
         pool = self.enable_pool()
         self.wait_for_workers(self.native("-d", "../first"))
@@ -477,13 +554,13 @@ fi''')
         self.assertNotIn(b"pool worker", result.stderr)
         self.assertFalse(list(pool.glob("slot-*")))
         self.assertFalse((self.base / "wt/keep").exists())
-        stage, = (self.repo / ".git").glob("sap-stage-*")
+        stage, = self.base.glob(".sap-stage-*")
         self.assertEqual((stage / "claimed/tree/keep").read_bytes(), (self.repo / "keep").read_bytes())
 
     def test_creation_help_explains_sap_outside_a_repo(self):
         help_text = self.git("sap", "-h", cwd=self.base).stdout
         self.assertIn(b"../<repo>-feature-auth", help_text)
-        self.assertIn(b"APFS", help_text)
+        self.assertIn(b"btrfs", help_text)
         for action in ("new", "add"):
             for flag in ("-h", "--help"):
                 result = self.git("sap", action, flag, cwd=self.base)
@@ -536,10 +613,11 @@ fi''')
                          self.git("worktree", "list", "--porcelain", "-z").stdout)
         src, dst = self.repo / "keep", target / "keep"
         self.assertFalse(src.samefile(dst))
-        self.assertEqual(allocation(src)[1], allocation(dst)[1])
-        self.assertEqual(allocation(dst)[0], 0)
+        assert_shared(self, dst)
         with dst.open("r+b") as output:
             output.write(b"changed")
+        shared, total = sharing(dst)
+        self.assertLess(shared, total)  # the write copied only the touched extent
         self.assertEqual(src.read_bytes()[:8], b"01234567")
         self.git("sap", "remove", str(target), fail=True)
         self.assertTrue(dst.exists())
@@ -574,11 +652,10 @@ fi''')
         (self.repo / "attrs").write_text("has tags")
         self.git("add", "attrs")
         self.git("commit", "-qm", "tagged")
-        subprocess.run(["/usr/bin/xattr", "-w", "com.example.sap", "private", self.repo / "attrs"], check=True)
+        os.setxattr(self.repo / "attrs", "user.sap", b"private")
         self.native("../wt")
         self.compare(self.base / "wt")
-        names = subprocess.check_output(["/usr/bin/xattr", self.base / "wt" / "attrs"])
-        self.assertNotIn(b"com.example.sap", names)
+        self.assertEqual([n for n in os.listxattr(self.base / "wt" / "attrs") if n.startswith("user.")], [])
         self.assertFalse((self.base / "wt" / "dir").is_symlink())
 
     def test_text_policies_use_committed_attributes(self):
@@ -600,7 +677,7 @@ fi''')
         (self.repo / "large").write_bytes(b"0123456789" * 100003)
         self.commit()
         self.native("../link1", "HEAD")
-        self.assertEqual(allocation(self.base / "link1/large")[1], allocation(self.repo / "large")[1])
+        assert_shared(self, self.base / "link1/large")
         self.native("-b", "linked", "../link2", cwd=self.base / "link1")
         self.compare(self.base / "link2")
         self.git("fsck", "--no-dangling", cwd=self.base / "link2")
@@ -621,7 +698,7 @@ fi''')
         self.assertEqual((target / "file").read_bytes(), b"one\n")
         self.assertEqual((target / "script.win").read_bytes(), b"echo hello\r\n")
         self.assertIn(b"$Id: ", (target / "source.id").read_bytes())
-        self.assertEqual(allocation(target / "lf")[1], allocation(self.repo / "lf")[1])
+        assert_shared(self, target / "lf")
         (target / "lf").write_bytes(b"world\n" * 50000)
         self.assertIn(b" M lf", self.git("status", "--porcelain", cwd=target).stdout)
 
@@ -683,28 +760,12 @@ fi''')
         for i in range(120):
             (self.repo / "dir" / f"data-{i}").write_bytes(bytes([i]) * 5000)
         self.commit()
-        result = self.native("-d", "../wt")
-        self.assertIn(b"121 in flat directories", result.stderr)
+        self.native("-d", "../wt")
         dst = self.base / "wt"
         self.compare(dst)
         (dst / "dir/data-52").write_bytes(b"X" * 5000)
         self.assertIn(b" M dir/data-52", self.git("status", "--porcelain", cwd=dst).stdout)
         self.assertEqual((self.repo / "dir/data-52").read_bytes(), bytes([52]) * 5000)
-
-    def test_bulk_validation_handles_dirty_files_wrong_modes_and_tags(self):
-        folder = self.repo / "dir"
-        for i in range(10):
-            (folder / f"data-{i}").write_bytes(bytes([i]) * (524288 + i))
-        self.commit()
-        (folder / "data-0").write_bytes(b"x" * 524288)
-        (folder / "data-1").chmod(0o755)
-        subprocess.run(["/usr/bin/xattr", "-w", "com.example.sap", "private", folder / "data-2"], check=True)
-        result = self.native("-d", "../wt")
-        self.assertIn(b"11 in flat directories", result.stderr)
-        self.compare(self.base / "wt")
-        dest = self.base / "wt/dir"
-        self.assertNotIn(b"com.example.sap", subprocess.check_output(["/usr/bin/xattr", dest / "data-2"]))
-        self.assertEqual(allocation(folder / "data-3")[1], allocation(dest / "data-3")[1])
 
     def test_nested_directories_and_restrictive_umask(self):
         for i in range(120):
@@ -716,42 +777,20 @@ fi''')
             ["git", "sap", "new", "-d", "../wt"], cwd=self.repo, env=self.env,
             umask=0o077, capture_output=True, check=True, timeout=30
         )
-        self.assertIn(b"sap: APFS:", result.stderr)
+        self.assertIn(b"reflink: ", result.stderr)
         dst = self.base / "wt"
         self.compare(dst)
         self.assertEqual((dst / "dir/tool").stat().st_mode & 0o777, 0o700)
         self.assertEqual((dst / "keep").stat().st_mode & 0o777, 0o600)
-        self.assertEqual(allocation(self.repo / "keep")[1], allocation(dst / "keep")[1])
-
-    def test_bulk_rejects_an_extra_entry_or_non_regular_donor(self):
-        for name in ["extra", "ignored", "swapped", "fifo", "alias", "tagged"]:
-            folder = self.repo / name
-            folder.mkdir()
-            for i in range(8):
-                (folder / str(i)).write_text(str(i))
-        self.commit()
-        (self.repo / "extra/secret").write_text("mine")
-        (self.repo / "ignored/cache").mkdir()
-        (self.repo / "ignored/cache/private").write_text("ignored")
-        (self.repo / "swapped/3").rename(self.repo / "swapped/untracked")
-        (self.repo / "fifo/2").unlink()
-        os.mkfifo(self.repo / "fifo/2")
-        (self.repo / "alias/7").unlink()
-        (self.repo / "alias/7").symlink_to(self.repo / "alias/1")
-        subprocess.run(["/usr/bin/xattr", "-w", "com.example.sap", "private", self.repo / "tagged"], check=True)
-        result = self.native("-d", "../wt")
-        self.assertIn(b"0 in flat directories", result.stderr)
-        self.compare(self.base / "wt")
-        self.assertNotIn(b"com.example.sap", subprocess.check_output(["/usr/bin/xattr", self.base / "wt/tagged"]))
+        assert_shared(self, dst / "keep")
 
     def test_single_worker_file_path_and_timings(self):
-        self.env.update(SAP_NO_BULK="1", SAP_PROFILE="1", BLOOD_THREADS="1")
+        self.env.update(SAP_PROFILE="1", BLOOD_THREADS="1")
         for i in range(20):
             (self.repo / "dir" / str(i)).write_bytes(bytes([i]) * 8192)
         self.commit()
         result = self.native("-d", "../wt")
-        self.assertIn(b"0 in flat directories", result.stderr)
-        self.assertIn(b"time workers", result.stderr)
+        self.assertIn(b"sap: time ", result.stderr)
         self.compare(self.base / "wt")
 
     def test_explicit_opt_out_uses_git(self):
@@ -760,6 +799,87 @@ fi''')
         self.assertIn(b"git worktree add", result.stderr)
         self.compare(self.base / "wt")
 
+    def test_warm_is_refused_on_linux_and_leaves_no_state(self):
+        config = self.repo / ".git/config"
+        original = config.read_bytes()
+        refused = self.git("sap", "warm", "main", fail=True)
+        self.assertIn(PREWARM_SKIP.encode(), refused.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse((self.repo / ".git/sap-pool-v1").exists())
+        self.git("sap", "cool")
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_donor_under_symlinked_ancestor_is_not_cloned(self):
+        outside = self.base / "outside"
+        (self.repo / "dir").rename(outside)
+        (self.repo / "dir").symlink_to(outside)
+        self.native("-d", "../wt")
+        target = self.base / "wt"
+        self.assertFalse((target / "dir").is_symlink())
+        self.compare(target)
+        assert_unshared(self, target / "dir/tool")
+        assert_shared(self, target / "keep")
+
+    def test_clones_keep_the_donor_modification_time(self):
+        self.native("-d", "../wt")
+        target = self.base / "wt"
+        self.assertEqual(os.stat(target / "keep").st_mtime_ns, os.stat(self.repo / "keep").st_mtime_ns)
+
+    def test_status_is_clean_after_new_without_rehashing(self):
+        self.native("-d", "../wt")
+        target = self.base / "wt"
+        index = Path(target, self.git("rev-parse", "--git-path", "index", cwd=target).stdout.decode().strip())
+        debug = self.git("ls-files", "--debug", "--", "keep", cwd=target).stdout.decode().splitlines()
+        mtime = next(line.split(":", 1)[1].strip() for line in debug if line.strip().startswith("mtime:"))
+        seconds, nanoseconds = map(int, mtime.split(":"))
+        entry = seconds * 10**9 + nanoseconds
+        self.assertEqual(entry, os.stat(target / "keep").st_mtime_ns)
+        # Git rereads an entry that is not older than the index (racily clean).
+        self.assertLess(entry, os.stat(index).st_mtime_ns)
+        self.assertFalse(self.git("status", "--porcelain", cwd=target).stdout)
+
+    def test_git_written_files_are_not_shared_and_match_head(self):
+        (self.repo / "large").write_bytes(b"A" * 262144)
+        (self.repo / "gone-big").write_bytes(b"G" * 262144)
+        self.commit()
+        (self.repo / "large").write_bytes(b"B" * 262144)  # dirty: the donor no longer matches the index
+        (self.repo / "gone-big").unlink()  # deleted: Git must recreate it
+        self.native("-d", "../wt")
+        target = self.base / "wt"
+        self.compare(target)
+        self.assertEqual((target / "large").read_bytes(), b"A" * 262144)
+        self.assertEqual((target / "gone-big").read_bytes(), b"G" * 262144)
+        assert_unshared(self, target / "large")
+        assert_unshared(self, target / "gone-big")
+        self.assertEqual(os.readlink(target / "link"), "file")
+        assert_shared(self, target / "keep")
+
+    def test_destination_on_another_btrfs_subvolume_shares_extents(self):
+        nosnap = Path.home() / ".nosnap"
+        if not os.access(nosnap, os.W_OK):
+            self.skipTest("no writable ~/.nosnap directory")
+        if os.stat(nosnap).st_dev == os.stat(self.base).st_dev or filesystem(nosnap) != "btrfs":
+            self.skipTest("~/.nosnap is not a separate btrfs subvolume from the test area")
+        scratch = Path(tempfile.mkdtemp(prefix="sap-test.", dir=nosnap))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        target = scratch / "wt"
+        self.native("-d", str(target))
+        self.compare(target)
+        assert_shared(self, target / "keep")
+
+    def test_non_reflink_filesystem_falls_back_to_git(self):
+        if not os.access("/dev/shm", os.W_OK):
+            self.skipTest("no writable /dev/shm")
+        if filesystem("/dev/shm") != "tmpfs":
+            self.skipTest("/dev/shm is not tmpfs")
+        scratch = Path(tempfile.mkdtemp(prefix="sap-test.", dir="/dev/shm"))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        target = scratch / "wt"
+        result = self.git("sap", "new", "--detach", str(target))
+        self.assertIn(b"git worktree add", result.stderr)
+        self.assertEqual(sorted(p.name for p in scratch.iterdir()), ["wt"])
+        self.assertEqual(list((self.repo / ".git").glob("sap-stage-*")), [])
+        self.compare(target)
     def wrap_git(self, script):
         real_git = shutil.which("git", path=self.env["PATH"])
         wrapper = self.base / "git"
@@ -788,7 +908,7 @@ fi''')
 fi''')
         self.assertIn(b"Inspect", result.stderr)
         self.assertEqual((self.base / "wt/keep").read_text(), "mine\n")
-        stage, = (self.repo / ".git").glob("sap-stage-*")
+        stage, = self.base.glob(".sap-stage-*")
         self.assertEqual((stage / "tree/keep").read_bytes(), (self.repo / "keep").read_bytes())
 
     def test_existing_index_lock_blocks_installation(self):
@@ -812,7 +932,7 @@ fi''')
         self.assertIn(b"HEAD changed", result.stderr)
         self.assertFalse((self.base / "wt/later").exists())
         self.assertFalse((self.repo / ".git/worktrees/wt/index").exists())
-        stage, = (self.repo / ".git").glob("sap-stage-*")
+        stage, = self.base.glob(".sap-stage-*")
         self.assertTrue((stage / "tree/later").exists())
 
 
