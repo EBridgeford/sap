@@ -1,0 +1,178 @@
+namespace tools
+
+// Sap as this fork uses it: opencode creates agent worktrees with `git sap new --detach <dir> <commit>` from a
+// checkout in one btrfs subvolume into ~/.nosnap (another subvolume of the same filesystem), and removes them with
+// `git worktree remove`. Clone checks read FIEMAP: a clone has its donor's physical extent, flagged shared.
+
+// Nothing of a creation may be left behind: neither the private index in the Git directory nor the tree staged
+// beside the destination.
+priv fn no_stages(r: Run, dest_parent: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError, Fault } {
+    let admin = r.git(["rev-parse", "--absolute-git-dir"])?.trim()
+    assert matching(admin, "sap-stage-")?.is_empty()
+    assert matching(dest_parent, ".sap-stage-")?.is_empty()
+}
+
+priv fn registered_at(r: Run, dir: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    r.git(["worktree", "list", "--porcelain"])?.split("\n").contains("worktree $dir")
+}
+
+@tag("subvolume")
+test "a detached worktree on another btrfs subvolume is a verified reflink clone and removes cleanly" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-subvolume-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let home = std.sys.Env.var("HOME") ?? "/"
+        let other = std.sys.Env.var("SAP_TEST_SUBVOLUME") ?? "$home/.nosnap"
+        let far = std.r#test.TempDir.new_in(other, "sap-subvolume-dest-")?
+        defer far.close()?
+        let parent = std.sys.Fs.resolve(far.path())?
+        assert std.sys.Fs.stat(parent)?.dev != std.sys.Fs.stat(r.dir)?.dev
+        let dest = "$parent/wt"
+        let commit = r.rev()?
+        let log = r.native(["--detach", dest.clone(), commit.clone()])?
+        assert log.contains("sap: reflink: 4 cloned")
+        let wt = r.at(dest)
+        assert wt.rev()? == commit
+        assert wt.git(["branch", "--show-current"])?.is_empty()
+        assert wt.git(["status", "--porcelain"])?.is_empty()
+        assert same_extent("$dest/keep", "${r.dir}/keep")?
+        compare(r, dest)?
+        no_stages(r, parent)?
+        assert registered_at(r, dest)?
+        let _ = r.git(["worktree", "remove", dest.clone()])?
+        assert !std.sys.Fs.exists(dest)?
+        assert !registered_at(r, dest)?
+        assert std.sys.Fs.stat("${r.dir}/keep")?.len == 262144
+    }
+}
+
+test "an older start point clones what still matches and lets Git write what changed" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-start-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let old = r.rev()?
+        put("${r.dir}/file", "two\n")?
+        put("${r.dir}/later", "only on HEAD")?
+        r.commit()?
+        let dest = tmp.join("old")?
+        let log = r.native(["--detach", dest.clone(), old.clone()])?
+        assert log.contains("written by Git")
+        let wt = r.at(dest)
+        assert wt.rev()? == old
+        assert text("$dest/file")? == "one\n"
+        assert !std.sys.Fs.exists("$dest/later")?
+        assert same_extent("$dest/keep", "${r.dir}/keep")?
+        assert wt.git(["status", "--porcelain"])?.is_empty()
+        compare(r, dest, old)?
+    }
+}
+
+test "files the donor cannot share are written by Git, and a refused fast path falls back whole" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-fallback-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        // A dirty donor: the edit must not reach the new worktree, and Git writes that file.
+        put("${r.dir}/keep", std.text.repeat("edited!!", 32768))?
+        let dest = tmp.join("dirty")?
+        let log = r.native(["--detach", dest.clone(), r.rev()?])?
+        // The seed has 4 shareable files and 1 Git always writes; the edit moves one more to Git.
+        assert log.contains("sap: reflink: 3 cloned, 2 written by Git")
+        assert text("$dest/keep")? == std.text.repeat("01234567", 32768)
+        assert !same_extent("$dest/keep", "${r.dir}/keep")?
+        assert r.at(dest).git(["status", "--porcelain"])?.is_empty()
+        // SAP_NO_CLONE: the whole request goes to `git worktree add`, which still checks out the commit.
+        let plain = tmp.join("plain")?
+        let child = r.clone()
+        child.env.insert("SAP_NO_CLONE", "1")
+        child.env.insert("SAP_NO_DEDUPE", "1")
+        let trace = child.trace(["sap", "new", "--detach", plain.clone(), r.rev()?])?
+        assert trace.contains("git worktree add")
+        assert !trace.contains("sap: reflink:")
+        assert r.at(plain).git(["status", "--porcelain"])?.is_empty()
+        assert registered_at(r, plain)?
+    }
+}
+
+test "a failed registration leaves no worktree and no staging behind" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-failed-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let out = intercept(r, tmp.path(), r#"if [ "$1" = worktree ] && [ "$2" = add ]; then echo refused >&2; exit 1; fi"#)?
+        assert !(out.status is .Code { code: 0 })
+        assert !std.sys.Fs.exists(tmp.join("wt")?)?
+        assert !registered_at(r, tmp.join("wt")?)?
+        no_stages(r, tmp.path())?
+    }
+}
+
+test "git worktree remove refuses a dirty worktree and removes a clean one, keeping branches" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-remove-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let dest = tmp.join("wt")?
+        let _ = r.native(["-b", "topic", dest.clone()])?
+        put("$dest/untracked", "work in progress")?
+        let refused = r.reject(["worktree", "remove", dest.clone()])?
+        assert refused.contains("modified or untracked files")
+        assert text("$dest/untracked")? == "work in progress"
+        std.sys.Fs.remove("$dest/untracked")?
+        let _ = r.git(["sap", "remove", dest.clone()])?
+        assert !std.sys.Fs.exists(dest)?
+        assert r.rev("refs/heads/topic")? == r.rev()?
+    }
+}
+
+test "dedupe shares a Git-written checkout's unchanged files with the donor, and only those" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-dedupe-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let dest = tmp.join("wt")?
+        let _ = r.git(["worktree", "add", "-q", "--detach", dest.clone()])?
+        put("$dest/big", std.text.repeat("other!!!", 32768))?
+        put("${r.dir}/big", std.text.repeat("donor!!!", 32768))?
+        assert !same_extent("$dest/keep", "${r.dir}/keep")?
+        let log = r.at(dest).trace(["sap", "dedupe", dest.clone(), r.dir.clone()])?
+        assert log.contains("files shared")
+        assert same_extent("$dest/keep", "${r.dir}/keep")?
+        assert text("$dest/keep")? == std.text.repeat("01234567", 32768)
+        assert !same_extent("$dest/big", "${r.dir}/big")?
+        assert r.at(dest).git(["status", "--porcelain"])? == "?? big\n"
+        // After a fallback to Git, the same pass runs by itself.
+        let auto = tmp.join("auto")?
+        let child = r.clone()
+        child.env.insert("SAP_NO_CLONE", "1")
+        let trace = child.trace(["sap", "new", "--detach", auto.clone()])?
+        assert trace.contains("sap: dedupe:")
+        assert same_extent("$auto/keep", "${r.dir}/keep")?
+        assert r.at(auto).git(["status", "--porcelain"])?.is_empty()
+    }
+}
+
+test "include clones ignored directories with their modes, times and links" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-include-linux-")?
+        defer tmp.close()?
+        let r = seed(tmp.path())?
+        let src = "${r.dir}/cache"
+        std.sys.Fs.make_dir_all("$src/deps/nested")?
+        put("$src/deps/nested/blob", std.text.repeat("cached!!", 16384))?
+        script("$src/tool", "exit 0")?
+        std.sys.Fs.symlink("deps/nested/blob", "$src/link")?
+        let dest = tmp.join("wt")?
+        let log = r.native(["-b", "topic", dest.clone(), "--include", "cache"])?
+        assert log.contains("included 2 files")
+        assert same_extent("$dest/cache/deps/nested/blob", "$src/deps/nested/blob")?
+        assert std.sys.Fs.stat("$dest/cache/tool")?.mode == std.sys.Fs.stat("$src/tool")?.mode
+        assert std.sys.Fs.stat("$dest/cache/deps/nested/blob")?.modified.ns == std.sys.Fs.stat("$src/deps/nested/blob")?.modified.ns
+        assert std.sys.Fs.read_link("$dest/cache/link")? == "deps/nested/blob"
+        assert r.at(dest).git(["status", "--porcelain"])?.is_empty()
+        no_stages(r, tmp.path())?
+    }
+}

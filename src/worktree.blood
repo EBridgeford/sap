@@ -56,13 +56,13 @@ priv fn check_config(text: str) -> Warming fails { Problem } {
     Warming { allowed: symlinks && hook_enabled, command: if active { move command } else { "" } }
 }
 
-priv fn source() -> (Repo, Warming)
+priv fn source(start: Start = .Head) -> (Repo, Warming)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_ATTR_SOURCE"] {
         if std.sys.Env.var_bytes(name).is_some() { fail Problem { why: "$name is set" } }
     }
     let (repo, config) = all {
-        inspect(".")?,
+        inspect(".", start)?,
         capture(git([
             "config", "--null", "--get-regexp",
             "^(core\\.(repositoryformatversion|autocrlf|eol|hookspath|sparsecheckout|worktree|symlinks)|hook\\..+\\.event|hook\\.sap-prewarm\\.(command|enabled)|worktree\\.guessremote)$",
@@ -78,13 +78,13 @@ priv fn source() -> (Repo, Warming)
 
 priv fn preflight(req: Request) -> (Repo, Warming)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
-    let (repo, warming) = source()?
+    let (repo, warming) = source(req.start)?
     if std.sys.Fs.exists(req.path)? { fail Problem { why: "destination exists" } }
     // No st_dev comparison: btrfs gives every subvolume its own st_dev, yet
     // FICLONE works across them. A real cross-filesystem destination fails
     // the first reflink with EXDEV and the whole request goes to Git.
     let destination = std.sys.Fs.resolve(req.path)?
-    if req.infer_branch {
+    if req.start is .InferBranch {
         let name = std.path.file_name(destination) ?? ""
         let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
         if exit_code(branch.status) != 1 { fail Problem { why: "existing or ambiguous branch" } }
@@ -92,32 +92,9 @@ priv fn preflight(req: Request) -> (Repo, Warming)
     (repo, warming)
 }
 
-// Resolve the start point before anything is created. Where a name could
-// mean more than one thing, Git decides: rev-parse warnings (ambiguous names),
-// a branch that is not local when the caller named a branch, and a local
-// branch already checked out elsewhere all fall back to Git.
-priv fn start(repo: Repo, req: Request) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    if req.existing_branch {
-        let ref = "refs/heads/${req.start}"
-        let branch = output(git(["show-ref", "--verify", "--quiet", ref.clone()]))?
-        if exit_code(branch.status) != 0 { fail Problem { why: "${req.start} is not a local branch" } }
-        let listing = capture(git(["worktree", "list", "--porcelain"]))?
-        for line in listing.split("\n") {
-            if line == "branch $ref" { fail Problem { why: "branch ${req.start} is already checked out" } }
-        }
-    }
-    let found = output(git(["rev-parse", "--verify", "--end-of-options", "${req.start}^{commit}"]))?
-    if exit_code(found.status) != 0 || found.stderr.len() != 0 {
-        fail Problem { why: "start point ${req.start} is ambiguous or not a commit" }
-    }
-    let text = std.text.from_utf8(found.stdout) catch {
-        std.Malformed { .. } => fail Problem { why: "non-UTF-8 Git output" },
-    }
-    let commit = one_line(text)?
-    if commit.len() != repo.head.len() { fail Problem { why: "unexpected object format" } }
-    commit
-}
-
+// The index and markers stay in the Git admin directory. The tree is staged
+// beside the destination: rename(2) cannot cross btrfs subvolumes, and the
+// repository and ~/.nosnap are often different subvolumes of one filesystem.
 priv fn scratch(repo: Repo, dest: str) -> Stage needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed("sap")
     let dir = "${repo.admin}/sap-stage-$pid-$nonce"
@@ -171,12 +148,12 @@ priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio
 
 // From registration onward we never delegate, reset, or remove a worktree.
 // Check the actual linked checkout and claim its index lock before publishing.
-priv fn install(repo: Repo, commit: str, stage: Stage, dest: str)
+priv fn install(repo: Repo, stage: Stage, dest: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Linux } fails { std.sys.IoError, Problem } {
     let target = inspect(dest)?
     let admin_parent = std.path.parent(target.admin) ?? ""
     if target.root != dest || target.common != repo.common || target.admin == repo.admin
-        || admin_parent != "${repo.common}/worktrees" || target.head != commit
+        || admin_parent != "${repo.common}/worktrees" || target.commit != repo.commit
         || !(std.sys.Fs.lstat("$dest/.git")?.kind is .File) {
         fail Problem { why: "registered checkout or HEAD changed during preparation" }
     }
@@ -205,7 +182,7 @@ priv fn install(repo: Repo, commit: str, stage: Stage, dest: str)
     publish(stage.index, index)?
 }
 
-priv fn registered(repo: Repo, commit: str, stage: Stage, dest: str, args: Vec<str>, counts: Counts, mut timings: Timer)
+priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>, counts: Counts, mut timings: Timer)
     -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Linux }
     fails { std.sys.IoError, Problem } {
     let status = worktree("add", args, true)?
@@ -217,22 +194,20 @@ priv fn registered(repo: Repo, commit: str, stage: Stage, dest: str, args: Vec<s
         discard(stage)
         return status
     }
-    install(repo, commit, stage, dest)?
+    install(repo, stage, dest)?
     discard(stage)
     mark(mut timings, "install")
     trace("reflink: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git")
     0
 }
 
-priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
+priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.SignalWatcher)
     -> u8 needs { Checkout }
     fails { std.sys.IoError, Problem, Cancelled } {
     let timings = timer(enabled("SAP_PROFILE"))
     let (repo, warming) = preflight(req)?
-    let commit = start(repo, req)?
     let dest = std.sys.Fs.resolve(req.path)?
-    // Prewarmed spares hold branch tips. Any other start point builds its own index.
-    let watched = if commit == repo.head { matching_branch(repo, warming) } else { "" }
+    let watched = matching_branch(repo, warming)
     let stage = scratch(repo, dest)?
     mark(mut timings, "preflight")
     let counts = try {
@@ -242,7 +217,24 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
                 stage = move claimed
                 counts
             },
-            .None => prepare(repo, commit, stage, watcher, mut timings, false)?,
+            .None => {
+                let purpose: Preparation = if dirs.is_empty() { .Normal } else { .WithIncludes }
+                prepare(repo, stage, watcher, mut timings, purpose)?
+            },
+        }
+        if !dirs.is_empty() {
+            check_signal(watcher)?
+            include_dirs(repo, stage, dirs, dest, watcher)?
+            mark(mut timings, "include")
+        }
+        // A fetch or commit can move the start point during a long copy.
+        // Pass the original argument to Git for branch and upstream handling.
+        if !dirs.is_empty() || req.start is .Revision(_) {
+            if inspect(".", req.start)?.commit != repo.commit {
+                let rev = if req.start is .Revision(name) { name.clone() } else { "HEAD" }
+                fail Problem { why: "$rev moved during preparation" }
+            }
+            mark(mut timings, "revision")
         }
         check_signal(watcher)?
         ready
@@ -254,7 +246,7 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
     }
     // Handle every failure here. An error escaping this boundary would
     // allow a second `worktree add` against a possibly registered path.
-    let status = registered(repo, commit, stage, dest, args, counts, mut timings) catch {
+    let status = registered(repo, stage, dest, args, counts, mut timings) catch {
         Problem { why } => {
             std.sys.Stdio.eprintln("sap: $why. Inspect $dest, ${stage.dir} and ${stage.outer} before retrying.")
             1
@@ -268,20 +260,22 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
     status
 }
 
-priv fn attempt(req: Request, args: Vec<str>)
+priv fn attempt(req: Request, args: Vec<str>, dirs: Vec<str>)
     -> Option<u8> needs { Checkout }
-    fails { std.sys.IoError } {
+    fails { std.sys.IoError, Problem } {
     let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
     defer watcher.close()?
     let outcome: Option<u8> = try {
-        .Some(create(req, args, watcher)?)
+        .Some(create(req, args, dirs, watcher)?)
     } catch {
         Cancelled { code } => return .Some(code),
         Problem { why } => {
+            if !dirs.is_empty() { fail Problem { why: "--include: $why" } }
             trace("git worktree add ($why)")
             .None
         },
         std.sys.IoError { path, kind } => {
+            if !dirs.is_empty() { fail Problem { why: "--include: $path: ${kind.message()}" } }
             trace("git worktree add ($path: ${kind.message()})")
             .None
         },

@@ -4,9 +4,9 @@
 *.exe
 *.exp
 /git-sap
-git-sap
 *.lib
 *.o
 *.obj
 *.pdb
-__pycache__/
+/result
+/result-*

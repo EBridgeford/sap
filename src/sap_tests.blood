@@ -1,43 +1,19 @@
 namespace sap
 
-priv fn parsed(args: Vec<str>) -> Request {
-    request(args) ?? Request { path: "", infer_branch: false, start: "", existing_branch: false }
-}
-
-test "recognize the fast path's forms and start points" {
-    let branch = parsed(["-b", "feature/auth", "../wt", "HEAD~2"])
-    assert branch.path == "../wt"
-    assert branch.start == "HEAD~2"
-    assert !branch.existing_branch
-    assert !branch.infer_branch
-    let detached = parsed(["--detach", "../wt", "origin/main"])
-    assert detached.path == "../wt"
-    assert detached.start == "origin/main"
-    assert !detached.existing_branch
-    let plain = parsed(["-d", "../wt"])
-    assert plain.start == "HEAD"
-    assert plain.path == "../wt"
-    let existing = parsed(["../wt", "fix/login"])
-    assert existing.existing_branch
-    assert existing.start == "fix/login"
-    let inferred = parsed(["../wt"])
-    assert inferred.infer_branch
-    assert inferred.start == "HEAD"
-    assert request(["-b", "feature/auth", "../wt", "HEAD"]).is_some()
-    assert request(["--detach", "../wt"]).is_some()
-    let head = parsed(["../wt", "HEAD"])
-    assert head.start == "HEAD"
-    assert !head.existing_branch
-    assert sibling("/tmp/my repo", "feature/auth") == "/tmp/my repo-feature-auth"
-}
-
-test "leave Git's own forms and malformed arguments to Git" {
+test "recognize checkout forms and preserve explicit revisions" {
+    assert request(["-b", "feature/auth", "../wt", "origin/main"]) is .Some(Request {
+        path: "../wt", start: .Revision("origin/main"),
+    })
+    assert request(["--detach", "../wt"]) is .Some(Request { start: .Head, .. })
+    assert request(["-b", "topic", "../wt"]) is .Some(Request { start: .Head, .. })
+    assert request(["../wt", "HEAD"]) is .Some(Request { start: .Head, .. })
+    assert request(["../wt"]) is .Some(Request { start: .InferBranch, .. })
+    assert request(["../wt", "HEAD~1"]) is .Some(Request { start: .Revision("HEAD~1"), .. })
+    for rev in ["", "-", "@", ":/subject", "--no-checkout"] {
+        assert request(["../wt", rev.clone()]).is_none()
+    }
     assert request(["--no-checkout", "../wt"]).is_none()
     assert request(["-b", "bad"]).is_none()
-    assert request(["-b", "", "../wt"]).is_none()
-    assert request(["-b", "x", "--track", "../wt"]).is_none()
-    assert request(["-b", "x", "../wt", "HEAD", "extra"]).is_none()
-    assert request(["-b", "x", "../wt", "--guess-remote"]).is_none()
     assert request(["-B", "danger", "../wt"]).is_none()
     assert request(["--orphan", "x", "../wt"]).is_none()
     assert request(["--detach", "", "HEAD"]).is_none()
@@ -46,6 +22,58 @@ test "leave Git's own forms and malformed arguments to Git" {
     assert request(["../wt", ""]).is_none()
     assert request(["../wt", "a", "b"]).is_none()
     assert request(["--", "-odd"]).is_none()
+}
+
+test "strip repeated include options, preserving Git operands" {
+    let (args, dirs) = split_includes(["new", "--include", "web/cache/", "-b", "demo", "--include=other dir"])?
+    assert args == ["-b", "demo"]
+    assert dirs == ["web/cache", "other dir"]
+    let (literal, none) = split_includes(["add", "--", "--include", "HEAD"])?
+    assert literal == ["--", "--include", "HEAD"]
+    assert none.is_empty()
+    let (lock, empty) = split_includes(["new", "--lock", "--reason", "--include", "../wt"])?
+    assert lock == ["--lock", "--reason", "--include", "../wt"]
+    assert empty.is_empty()
+    assert (try split_includes(["new", "--include"])).is_err()
+    for bad in ["", "/", "/tmp", ".", "../src", "dir//a", "foo/.GIT/bar", ":!", "--detach"] {
+        assert (try split_includes(["new", "--include", bad.clone()])).is_err()
+    }
+    for other in ["cache", "cache/lib", "cache/lib/sub"] {
+        assert (try split_includes(["new", "--include=cache/lib", "--include", other.clone()])).is_err()
+    }
+}
+
+test "relative links stay inside each individual include" {
+    assert stays_inside("../package/bin/tool", 1)
+    assert stays_inside("a/.././tool", 0)
+    assert !stays_inside("/outside", 5)
+    assert !stays_inside("../outside", 0)
+    assert !stays_inside("../lib/../../outside", 1)
+}
+
+test "include detects file edits and directory additions after copying" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-recheck-")?
+        defer tmp.close()?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let repo = Repo { root: root.clone(), admin: "", common: "", commit: "", hook: "" }
+        let stage = stage_at(repo, "$root/stage")
+        let device = std.sys.Fs.stat(root)?.dev
+        std.sys.Fs.make_dir_all("$root/cache")?
+        std.sys.Fs.make_dir_all("${stage.tree}/cache")?
+        std.sys.write_text("$root/cache/data", "before")?
+        let dir = copy_children(repo, stage, "cache", 0, device)?
+        recheck_dir(repo, stage, dir)?
+        std.sys.write_text("$root/cache/data", "after")?
+        let edited: Option<()> = try recheck_dir(repo, stage, dir)
+        assert edited.is_none()
+        assert std.sys.Fs.read_text("${stage.tree}/cache/data")? == "before"
+        std.sys.Fs.remove("${stage.tree}/cache/data")?
+        let again = copy_children(repo, stage, "cache", 0, device)?
+        std.sys.write_text("$root/cache/extra", "added")?
+        let added: Option<()> = try recheck_dir(repo, stage, again)
+        assert added.is_none()
+    }
 }
 
 test "v2 index keeps embedded tabs and newlines" {
@@ -160,6 +188,29 @@ test "keep Git's text check when CR and LF straddle read buffers" {
         }
     }
 }
+
+test "workers alternate between sections, including an uneven last round" {
+    let order = [job_index(i, 10, 3) for i in 0..10]
+    assert order == [0u64, 4, 7, 1, 5, 8, 2, 6, 9, 3]
+    for i in 0..8 {
+        assert job_index(i, 64, 8) == i * 8
+        assert job_index(i, 64, 1) == i
+    }
+}
+
+test "each planned file is claimed exactly once at every pool width" {
+    for files in 1..129 {
+        for workers in 1..(files + 1) {
+            let seen = Vec.filled(files, false)
+            for claim in 0..files {
+                let i = job_index(claim, files, workers)
+                assert i < files && !seen[i]
+                seen[i] = true
+            }
+        }
+    }
+}
+
 
 test "exclusive publish never replaces a competing file or symlink" {
     provide { std.sys.Host, Linux } {

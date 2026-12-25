@@ -1,0 +1,86 @@
+namespace tools
+
+priv extern service LinuxFs {
+    fn fiemap(fd: i32, request: u64, @ptr mut arg: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+priv const FS_IOC_FIEMAP: u64 = 0xC020660B
+priv const FIEMAP_FLAG_SYNC: u32 = 1
+priv const FIEMAP_EXTENT_SHARED: u32 = 0x2000
+
+// The first extent of a file, from FIEMAP (linux/fiemap.h: a 32-byte header, then 56-byte extents). A reflink
+// clone reports its donor's physical address and the shared flag; a file Git wrote has extents of its own.
+@derive(Copy)
+priv struct Extent { physical: u64, shared: bool, mapped: u32 }
+
+priv fn extent(path: str) -> Extent needs { LinuxFs, std.os.Libc } fails { Fault } {
+    let fd = std.os.open(path, std.os.O_RDONLY, 0) catch {
+        std.os.Errno { code } => fail Fault { why: "open $path (errno $code)" },
+    }
+    defer std.os.close_quiet(move fd)
+    let arg: [u8; 88] = [0; 88]
+    std.bytes.store_u64_le_slice(mut arg, 8, 0xFFFF_FFFF_FFFF_FFFF)
+    std.bytes.store_u32_le_slice(mut arg, 16, FIEMAP_FLAG_SYNC)
+    std.bytes.store_u32_le_slice(mut arg, 24, 1)
+    let _ = LinuxFs.fiemap(fd.borrow().raw_fd(), FS_IOC_FIEMAP, mut arg) catch {
+        std.os.Errno { code } => fail Fault { why: "FIEMAP $path (errno $code); a reflink filesystem is required" },
+    }
+    let mapped = std.bytes.load_u32_le(arg, 20)
+    Extent {
+        physical: if mapped == 0 { 0 } else { std.bytes.load_u64_le(arg, 40) },
+        shared: mapped != 0 && std.bytes.load_u32_le(arg, 72) & FIEMAP_EXTENT_SHARED != 0,
+        mapped,
+    }
+}
+
+// True when `copy` shares its first extent with `donor`: the same physical address, flagged shared.
+priv fn same_extent(copy: str, donor: str) -> bool needs { LinuxFs, std.os.Libc } fails { Fault } {
+    let a = extent(copy)?
+    let b = extent(donor)?
+    a.mapped != 0 && a.shared && b.shared && a.physical == b.physical
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let hash = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Fs.read_some(fd, mut buffer)? > 0 {
+        hash.update(buffer.view_of())
+        buffer.clear()
+    }
+    std.enc.hex_str(hash.finish())
+}
+@derive(std.Eq)
+priv enum Fingerprint {
+    Link { target: str }
+    File { executable: bool, sha256: str }
+}
+
+// Include ignored and untracked paths. Only the root .git belongs to Git.
+priv fn inventory(root: str, prefix: str, mut files: Map<str, Fingerprint>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let listing = std.sys.Fs.list_lossless("$root/$prefix")?
+    if !listing.invalid.is_empty() { fail Fault { why: "non-UTF-8 path in $root/$prefix" } }
+    for entry in listing.entries {
+        let name = "$prefix${entry.name}"
+        if name == ".git" { continue }
+        let path = "$root/$name"
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .Dir => inventory(root, "$name/", mut files)?,
+            .Symlink => files.insert(name.clone(), .Link { target: std.sys.Fs.read_link(path)? }),
+            .File => files.insert(name.clone(), .File {
+                executable: st.mode & 0o100 != 0, sha256: digest(path)?,
+            }),
+            .Other => fail Fault { why: "unexpected file type: $path" },
+        }
+    }
+}
+
+priv fn contents(root: str) -> Map<str, Fingerprint>
+    needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let files = Map.new<str, Fingerprint>()
+    inventory(root, "", mut files)?
+    files
+}

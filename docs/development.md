@@ -1,22 +1,37 @@
 # Developing Sap
 
-[Build on macOS](../README.md#build-on-macos) · [Prewarming](#prewarming) · [Safety limits](#safety-limits) · [Profile a checkout](#profile-a-checkout) · [Tests](#test) · [Benchmarks](benchmark.md)
+[Build on Linux](../README.md#build-on-linux) · [Prewarming](#prewarming) · [Safety limits](#safety-limits) · [Profile a checkout](#profile-a-checkout) · [Tests](#test) · [Benchmarks](benchmark.md)
+
+## Build locally
+
+From `sap/` with the [Linux build tools](../README.md#build-on-linux):
+
+```sh
+blood pkg fetch
+blood build --release -o git-sap
+export PATH="$PWD:$PATH"
+git sap -h
+```
+
+The first build needs network access to fetch Blood’s `verify` package. Rebuild `git-sap` after changing the source.
 
 ## How Sap creates a worktree
 
 Suppose you’ve edited `README.md` and left a large `assets` folder untouched. A new worktree needs the committed README and an independent copy of the assets. Git supplies the README. APFS lets both copies of the assets use the same disk blocks until someone writes to them.
 
-1. **Read the commit.** Git builds a [private index](../index.blood) from the start commit (`HEAD` unless you name another). Sap reads the paths, modes and blob IDs from this index and asks Git for the checkout attributes. It leaves the source index alone.
-2. **Prepare the directories.** Sap [creates directories in parallel](../plan.blood), one level at a time. A flat directory with at least four eligible files can use one [`fclonefileat`](../darwin.blood) call. Sap checks names and types against the plan before and after the clone. It clones other files individually from open descriptors and never follows symlinks to find a source file.
-3. **Verify the bytes.** Up to eight [Blood workers](../checkout.blood) each take the next file as they finish. Each worker reads the private clone in chunks of up to 256 KiB and [computes its Git blob ID](../blob.blood) with Apple’s CommonCrypto. It compares the digest with the index and checks that the file stayed unchanged. Git writes missing files, mismatches, symlinks, `.gitattributes` and paths that need special checkout conversions.
+1. **Read the commit.** Git resolves the start point (default `HEAD`) and builds a [private index](../src/checkout/index.blood) from that commit. Sap reads the paths, modes and blob IDs from this index and asks Git for the checkout attributes. It leaves the source index alone.
+2. **Prepare the directories.** Sap [creates directories in parallel](../src/checkout/plan.blood), one level at a time, in a private stage beside the destination. It clones each file individually with [`FICLONE`](../src/checkout/linux.blood) from an open descriptor, opened with `openat2` so that no symlink is followed to find a source file. Clones cross btrfs subvolumes of one filesystem.
+3. **Verify the bytes.** [Blood workers](../src/checkout/checkout.blood) take the next file as they finish. Each worker reads the private clone in chunks of up to 256 KiB and [computes its Git blob ID](../src/checkout/blob.blood) with Blood’s SHA-1 and SHA-256 hashers. It compares the digest with the index and checks that the file stayed unchanged. Git writes missing files, mismatches, symlinks, `.gitattributes` and paths that need special checkout conversions.
 4. **Update the index.** Workers borrow the index read-only. Once they finish, Sap records timestamps and file identity for verified plain files. For paths subject to LF normalization, workers also look for carriage returns while hashing. If they find one, Sap leaves the stat fields empty so Git can check the conversion. Otherwise Git can skip a second read. Git still refreshes and rewrites the index and checks it against the commit.
-5. **Register the worktree.** Git runs `worktree add --no-checkout`. Sap [checks the registration and `HEAD`](../worktree.blood), takes the index lock and moves top-level entries and the index into place. Exclusive renames prevent Sap from overwriting files another process created.
+5. **Register the worktree.** Git runs `worktree add --no-checkout`. Sap [checks the registration and `HEAD`](../src/worktree.blood), takes the index lock and moves top-level entries and the index into place. Exclusive renames prevent Sap from overwriting files another process created.
 
 ## When Sap uses Git
 
 `git sap new -b feature/auth` picks a folder beside the checkout root, even if you run it from a subdirectory. Slashes become hyphens, so `feature/auth` and `feature-auth` pick the same folder. If it already exists, Sap stops before creating the branch. To choose another folder, use `git sap new -b feature/auth ../auth`.
 
-For sharing, choose a **new folder on the same APFS volume**. Sap resolves the start point to one commit with `rev-parse` and builds the checkout from it. A local branch name is checked out; any other revision is detached. The source worktree's files are still the donors, and verification against the commit's blob IDs decides which files Git must write. Sap lets Git handle `--track`, `--guess-remote`, `-B`, `--orphan`, a remote-tracking name that Git would turn into a new branch, an ambiguous name, a branch checked out in another worktree and an existing empty directory. Sparse checkouts, submodules, custom filters, post-checkout hooks and some Git settings also trigger `git worktree add`.
+For sharing, choose a **new folder on the same reflink filesystem** (on btrfs, any subvolume of it). For example, `git sap new -b feature/ui ../ui origin/main` starts at your local `origin/main` without fetching. Sap looks for matching files in the worktree you ran it from. It passes `origin/main` through to Git so your usual branch tracking settings apply.
+
+Sap rechecks explicit revisions other than `HEAD` just before registration. If a name is ambiguous or the revision has moved, Sap hands the original request to `git worktree add`. Git also handles existing empty destinations, sparse checkouts, submodules, custom filters, post-checkout hooks and some Git settings. With [`--include`](#including-ignored-directories), Sap stops instead of falling back to Git.
 
 To see how many files Sap cloned or why it used Git, run `SAP_TRACE=1 git sap new --detach ../scratch`.
 
@@ -30,6 +45,23 @@ git sap dedupe ../login ../orchard    # explicit worktree and donor
 ```
 
 The command prints `N files shared, B bytes, M differ, K skipped`. `differ` counts files whose bytes did not match. `skipped` counts files the filesystem refused, or files with different sizes or no donor.
+
+## Including ignored directories
+
+```sh
+git sap new -b fix/ui ../ui origin/main --include node_modules
+git sap new --detach ../scratch --include web/node_modules --include api/node_modules
+```
+
+Each `--include` selects one literal directory relative to the current worktree’s root, even from a subdirectory. Choose non-overlapping directories and a destination outside them. Both the current worktree and the new checkout must ignore each directory itself. A rule like `cache/*` that only ignores its contents is insufficient. Sap rejects tracked files inside the selection, including staged additions.
+
+**Check the source first.** The first example checks out tracked files from `origin/main` and copies `node_modules` from your current worktree. That directory can contain local secrets or dependencies that don’t match the target commit. Sap runs no installer and checks no dependency versions. Use a clean install if you’re unsure. Generated files with embedded absolute paths can still refer to the original checkout.
+
+Sap [clones the selected files](../src/checkout/include.blood) into private staging before registration. Regular files get independent reflink clones, including separate copies of hard-linked files. Relative symlinks such as `.bin/tsc` must point directly to an existing entry inside the same selected directory. Links to other workspaces, absolute links, symlink chains, nested `.git` entries, special files and unsupported metadata such as custom file attributes stop the checkout. Directory permissions are subject to your umask.
+
+Finish installs and builds before starting Sap. It rechecks source metadata after copying, but a directory can change between checks. With prewarming, only tracked files come from the spare. Sap always reads included directories from the invoking worktree at creation time. They stay ignored: Git can delete them when removing the worktree, even if you changed them.
+
+With `--include`, Sap rechecks the start point after copying, even for `HEAD`. If the commit changed or preparation failed, Sap reports the problem and stops before asking Git to create a branch. The [same recovery steps](#if-creation-stops) apply once registration begins.
 
 ## Prewarming
 
@@ -53,15 +85,15 @@ These are individual observations. Checkout times include the first `git status 
 
 ### What runs in the background
 
-Sap checks for named hook support with `git hook list` (tested with Git 2.98.0). It registers [one named `reference-transaction` hook](../warm.blood) as `hook.sap-prewarm` in local Git configuration. It leaves files in `.git/hooks` alone and refuses a name collision. The hook records the executable’s absolute path. Git invokes a short shell check on reference updates, including unrelated ones. Only a **committed** update to the selected `refs/heads/…` launches Sap. A fetch that only advances `origin/main` leaves the spare alone. The hook exits successfully even if the executable is missing or fails.
+Sap checks for named hook support with `git hook list` (tested with Git 2.98.0). It registers [one named `reference-transaction` hook](../src/prewarm/warm.blood) as `hook.sap-prewarm` in local Git configuration. It leaves files in `.git/hooks` alone and refuses a name collision. The hook records the executable’s absolute path. Git invokes a short shell check on reference updates, including unrelated ones. Only a **committed** update to the selected `refs/heads/…` launches Sap. A fetch that only advances `origin/main` leaves the spare alone. The hook exits successfully even if the executable is missing or fails.
 
-After an update or a successful matching checkout, a [short-lived worker](../pool.blood) checks the latest local branch tip and prepares any missing replacement. It uses up to two Blood threads and exits when it finishes. If `main` changes again before you use the spare, the work spent preparing it goes to waste. Refills take a repository lock and recheck the branch before publishing. `new` never waits for the lock.
+After an update or a successful matching checkout, a [short-lived worker](../src/prewarm/pool.blood) checks the latest local branch tip and prepares any missing replacement. It uses up to two Blood threads and exits when it finishes. If `main` changes again before you use the spare, the work spent preparing it goes to waste. Refills take a repository lock and recheck the branch before publishing. `new` never waits for the lock.
 
 ### Storage and safety
 
-The private spare lives in `sap-pool-v1` under Git’s common directory, shared by linked worktrees. It has its own files and index and stays out of `git worktree list`. APFS shares unchanged file data; directory metadata, the index and files written by Git still cost space. A valid spare has no time limit. `new` can use it only when the requested `HEAD`, selected branch tip and spare all agree.
+The private spare lives in `sap-pool-v1` under Git’s common directory, shared by linked worktrees. It has its own files and index and stays out of `git worktree list`. APFS shares unchanged file data; directory metadata, the index and files written by Git still cost space. A valid spare has no time limit. `new` can use it only when the requested commit, selected branch tip and spare all agree.
 
-`new` claims a matching spare by exclusive rename into its private stage. Sap [checks the index and checkout attributes](../spare.blood) against fingerprints saved at preparation, checks the current umask and asks Git to compare the index with `HEAD`. It checks every file and ancestor for changes using APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
+`new` claims a matching spare by exclusive rename into its private stage. Sap [checks the index and checkout attributes](../src/prewarm/spare.blood) against fingerprints saved at preparation, checks the current umask and asks Git to compare the index with the requested commit. It checks every file and ancestor for changes using APFS identity, type, permissions, size, nanosecond modification and change times, and link counts. This catches extra entries even in ignored directories. The checks rely on private storage in a trusted local repository; they don’t rehash each file’s contents. A missing or rejected spare takes the ordinary preparation path. Registration and installation use the same safeguards either way.
 
 ### Turning it off
 
@@ -80,7 +112,7 @@ Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-wr
 
 Git can create a branch before it rejects an occupied destination. For `new -b <branch> [<path> [<start-point>]]`, Sap checks the path first. An inferred path must be new. An explicit path can also be an empty directory. Sap rejects symlinks in either case. This check doesn’t reserve the path: if two adds race, check `git sap list` and `git branch --list` before retrying.
 
-Wait for `git sap new` to finish before starting an agent. Installation takes several renames. A crash or `SIGKILL` can leave a partial worktree or a `sap-stage-*` directory inside the source Git directory.
+Wait for `git sap new` to finish before starting an agent. Installation takes several renames. A crash or `SIGKILL` can leave a partial worktree, a `sap-stage-*` directory inside the source Git directory or a `.sap-stage-*` directory beside the destination.
 
 Before registration, Sap can discard its staging directory and let Git take over. After registration, Sap never retries the add or deletes a partial checkout. If installation fails, run `git worktree list` and inspect the destination and staging paths Sap prints before retrying.
 
@@ -95,20 +127,36 @@ SAP_NO_CLONE=1 git sap new -b plain      # use Git for the entire checkout
 SAP_NO_DEDUPE=1 SAP_TRACE=1 git sap new --detach ../plain-git  # Git writes everything, no sharing
 ```
 
-The [timer](../profile.blood) uses a monotonic clock and writes to stderr. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
+The [timer](../src/profile.blood) uses a monotonic clock and writes to stderr. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
 
-Set `BLOOD_THREADS=1`, `4` or `8` before `git sap new` or `python3 bench.py` to vary concurrency. Sap uses Blood’s pool width with a cap of eight file workers. See [what changed the timings](benchmark.md#optimizing-sap).
+Sap uses Blood’s pool width, which defaults to one worker per available logical CPU. It starts at most one file worker per eligible file. Set `BLOOD_THREADS=4` before `git sap new` or the [local benchmark](benchmark.md#run-the-local-benchmark) to override the width. Background refills still use at most two workers.
+
+The plan groups files by directory. Sap divides the list into as many sections as there are file workers, then takes one file from each section in turn. With eight folders of eight files and eight workers, the first eight claims look like this:
+
+```text
+Directory order   A1  A2  A3  A4  A5  A6  A7  A8
+Interleaved       A1  B1  C1  D1  E1  F1  G1  H1
+```
+
+This spreads filesystem work across directories when the layout allows. All workers share one cursor. A worker can claim its next file while another is still verifying a large file.
 
 ## Test
 
-From `sap/` on Linux, run `make test`. It checks and lints the package, runs the Blood tests, builds the release executable and runs the Git integration tests with Python 3.11 or later. The Python scripts use only the standard library, and `make test` installs nothing.
+After [building locally](#build-locally), run these on Linux with `/tmp` on btrfs or XFS (or `TMPDIR` pointed at one):
 
-The integration tests create their repositories under `$TMPDIR` (default `/tmp`). That directory must be on btrfs or another filesystem with reflinks, and the sharing assertions fail elsewhere. Set `TMPDIR` to a btrfs subvolume if `/tmp` is not one. Sharing is checked per file with the `FIEMAP` ioctl: a cloned file's extents carry `FIEMAP_EXTENT_SHARED`, and a file Git wrote shares no extent.
+```sh
+blood check
+blood lint sap
+blood test
+(cd tools && BLOOD_NO_VERDICT_CACHE=1 blood test)
+```
 
-- [Blood tests](../sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall.
-- The [finite model](../lifecycle_tests.blood) explores a racing writer, cleanup and failed installation for one destination entry. Replacing exclusive rename with ordinary rename must produce a counterexample.
-- [Integration tests](../test_sap.py) run the release executable against real Git repositories, covering dirty checkouts, conversions, interrupts, competing claims and damaged donors. The Linux tests also check a donor behind a symlinked ancestor (Git writes it), clone modification times, a clean `git status` after `new` without rehashing, a destination on another btrfs subvolume under `~/.nosnap` (skipped when unavailable) and a `/dev/shm` destination that falls back to Git (skipped unless `/dev/shm` is tmpfs).
-- Prewarming is not supported on Linux. `git sap warm` refuses with "prewarming is not supported on Linux yet", and the prewarming tests are skipped with that reason.
+`nix flake check` builds `git-sap`, runs the Blood tests and runs the integration suite in the build sandbox, except for two tags it can’t host: `subvolume` (a destination on another btrfs subvolume, `$SAP_TEST_SUBVOLUME` or `~/.nosnap`) and `xattr` (the sandbox refuses extended attributes). `nix develop` gives Blood, Git and `setfattr` for running the full suite.
+
+- [Blood tests](../src/sap_tests.blood) exercise index parsing, path checks, blob verification and the exclusive rename syscall.
+- The [finite model](../src/lifecycle_tests.blood) explores a racing writer, cleanup and failed installation for one destination entry. Replacing exclusive rename with ordinary rename must produce a counterexample.
+- [Integration tests](../tools/tests) exercise `./git-sap` in disposable repositories. Rebuild the executable first. Disable cached test results because the binary and Git can change independently of the tests. Sharing is checked per file with the `FIEMAP` ioctl: a clone has its donor’s physical extent, flagged shared. [`linux_tests.blood`](../tools/tests/linux_tests.blood) covers this fork’s use: a detached worktree on another subvolume, older start points, fallback to Git, failed registration, removal, dedupe and `--include`.
+- Prewarming is not supported on Linux. `git sap warm` refuses with "prewarming is not supported on Linux yet". Upstream’s macOS-only tests (prewarming, directory clones, APFS attributes) and benchmarks are not part of this fork.
 
 ### Try different command sequences with Tear
 
@@ -117,11 +165,11 @@ The optional [Tear model](../cli.tear.ts) uses `feature/auth` and `feature-auth`
 From `sap/` with Node.js, npm and Bun installed:
 
 ```sh
-make
+blood build --release -o git-sap
 suite=$(mktemp -d)
 npm install --prefix "$suite" --ignore-scripts --no-audit --no-fund @anomaly/tear@0.4.0
 cp cli.tear.ts "$suite/"
 PATH="$PWD:$PATH" "$suite/node_modules/.bin/tear" test "$suite/cli.tear.ts" --seed 731 --runs 64
 ```
 
-To replay a failure, replace `--seed 731 --runs 64` with `--replay <token> --twice`. The [Tear CLI](https://github.com/anomalyco/tear) prints the token with the failing steps. The regular `make test` suite includes the collision regression and runs without Tear.
+To replay a failure, replace `--seed 731 --runs 64` with `--replay <token> --twice`. The [Tear CLI](https://github.com/anomalyco/tear) prints the token with the failing steps. The integration suite includes the collision regression and runs without Tear.

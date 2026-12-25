@@ -65,7 +65,7 @@ Twig’s [benchmark worker](https://github.com/leostera/git-twig/blob/4dc8826dd2
 | [Pulumi docs by ID](../twig-results/pulumi-sha.json) | 5.19 s / 1.20 GiB | 4.89 s / 2.05 MiB | 5.56 s / 1.20 GiB |
 | [playground `HEAD~1`](../twig-results/previous.json) | 1.36 s / 360.64 MiB | 1.48 s / 556 KiB | 1.44 s / 360.64 MiB |
 
-**Sap handed both requests to Git**, even though the Pulumi ID pointed to the same commit as `HEAD`. Twig [checks up to five worktrees](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/donor.rs#L83-L123) for matching files. It shared 14,802 files on Pulumi and 4,678 on the older `playground` checkout. Use `HEAD` or omit the start point to keep Sap’s copy-on-write behavior.
+**The benchmarked Sap build handed both requests to Git**, even though the Pulumi ID pointed to the same commit as `HEAD`. Twig [checks up to five worktrees](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/donor.rs#L83-L123) for matching files. It shared 14,802 files on Pulumi and 4,678 on the older `playground` checkout. Current Sap builds [share matching files from the invoking worktree](development.md#when-sap-uses-git) for both forms.
 
 ## Creation and first status
 
@@ -91,7 +91,7 @@ These are separate diagnostic runs with Git Trace2 enabled. Commands can overlap
 
 **Small repositories.** On [Workers starter](../twig-results/workers-starter-trace.json), Git launched 2 Git processes, Sap 9 and Twig 39, including the extension launcher. Twig made 13 `rev-parse`, 9 `config` and 4 `check-attr` calls. Sap combined repository queries into two `rev-parse` calls, ran one configuration query alongside the first and read attributes once. That fixed cost repeats for every worktree.
 
-**Large repositories.** Twig can [clone a whole tracked subtree](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/snapshot.rs#L89-L114), then [balance files by size](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/objects.rs#L50-L87) across four Git hash processes. Sap [batches flat directories](../plan.blood), then up to eight workers clone the remaining files and verify every clone. Its use of CommonCrypto has a [SHA-1 safety trade-off](development.md#safety-limits).
+**Large repositories.** Twig can [clone a whole tracked subtree](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/snapshot.rs#L89-L114), then [balance files by size](https://github.com/leostera/git-twig/blob/4dc8826dd209516cb5a1cbc37642151dbebc84d5/crates/git-twig/src/objects.rs#L50-L87) across four Git hash processes. Sap [batches flat directories](../src/checkout/plan.blood), then workers clone the remaining files and verify every clone. These runs used eight workers. Current builds use [Blood’s pool width](development.md#profile-a-checkout). Sap’s use of CommonCrypto has a [SHA-1 safety trade-off](development.md#safety-limits).
 
 | Trace | Twig snapshot | Twig `hash-object`, each of four concurrent processes | Sap planning and directory clones | Sap file workers |
 | --- | ---: | ---: | ---: | ---: |
@@ -113,9 +113,27 @@ The [inputs and reproduction guide](../twig-results/README.md) includes the pins
 
 ## Optimizing Sap
 
+### Spreading file work across directories
+
+On Pulumi docs, eight consecutive file claims used to span 1.94 directories on average. With [interleaving](development.md#profile-a-checkout), all 14,803 groups of eight consecutive claims spanned eight directories. This may reduce contention on APFS. Workers can still finish in any order.
+
+The table compares directory order with interleaving. Both Blood 0.0.23 release builds used eight workers on the same M1 Pro with the [same inputs](../twig-results/README.md). We alternated which build ran first over eight warm-cache rounds per repository, with profiling on and prewarming off. On Pulumi we ran 12 more rounds, adding a third build and testing all six orders twice.
+
+| Checkout | Median creation plus first status, before → after | Median time saved per pair | Faster rounds |
+| --- | ---: | ---: | ---: |
+| Pulumi docs | 1,472.6 ms → 1,369.1 ms | 100.5 ms | 19/20 |
+| Axo | 261.8 ms → 248.5 ms | 9.1 ms | 6/8 |
+| `playground` | 592.4 ms → 574.7 ms | 12.4 ms | 7/8 |
+
+We calculated savings within each round before taking the median. On Pulumi the file worker phase alone saved a median 96.1 ms per pair. On Axo one of the six wins was less than 0.1 ms.
+
+The third build was a prototype that copied jobs into a second list, interleaving 12 sections. Computing each position as needed with one section per worker was faster in 9 of 12 rounds and avoids that allocation.
+
+All 84 timed worktrees and nine warm-ups passed the [same checks](../twig-results/README.md#what-the-harness-checks). All builds shared the same number of files and used the same private space on each repository.
+
 ### Avoiding a second read of LF text
 
-Sap used to leave the index’s stat fields empty for every clone subject to LF normalization. That made `git update-index` read those files again. Sap now checks for carriage returns while [hashing the clone](../blob.blood). If the bytes match the commit and there are no carriage returns, LF normalization can’t change the file. Sap fills the stat fields. Git still checks files containing carriage returns and handles other conversions.
+Sap used to leave the index’s stat fields empty for every clone subject to LF normalization. That made `git update-index` read those files again. Sap now checks for carriage returns while [hashing the clone](../src/checkout/blob.blood). If the bytes match the commit and there are no carriage returns, LF normalization can’t change the file. Sap fills the stat fields. Git still checks files containing carriage returns and handles other conversions.
 
 We compared release builds before and after this change on the same M1 Pro. Each row gives the median of four warm-cache rounds, alternating which build went first. **Ready** includes `git sap new --detach <path> HEAD` and the first `git status --porcelain --untracked-files=no`. The refresh is part of that time.
 
@@ -163,17 +181,18 @@ These exploratory trials ran the executables directly with profiling enabled. Ea
 
 - **Work distribution and hashing.** Streaming paths to eight Git processes took 1,018 ms on `playground`. Blood workers claiming one file at a time and using CommonCrypto took 799 ms in the same three-round trial. User CPU during creation fell from 1,065 to 248 ms.
 - **Directory cloning.** In four rounds with eight workers, individual clones took 284 ms for the 2,048-file fixture. Batching eligible directories took 175 ms. On `playground` the same change reduced 788 ms to 673 ms. Sap also overlaps the repository and config queries and skips an extra disk flush for the intermediate index that Git replaces.
-- **Tuning.** The 128 MiB fixture took 121 ms with memory mapping and 101 ms with buffered reads. Raising the requested thread count from 8 to 12 or 16 gave no consistent benefit. `--opt 3 --lto thin` gave mixed results, so the Makefile keeps the ordinary Blood release build.
+- **Tuning.** The 128 MiB fixture took 121 ms with memory mapping and 101 ms with buffered reads. Raising the requested thread count from 8 to 12 or 16 gave no consistent benefit. `--opt 3 --lto thin` gave mixed results, so we kept the ordinary Blood release build.
 
 ### Run the local benchmark
 
-After [building Sap](../README.md#build-on-macos), run these from `sap/` with Python 3.11 or later:
+After [building locally](development.md#build-locally), run these from `sap/` on APFS:
 
 ```sh
-make bench
-python3 bench.py --rounds 6 --repo /path/to/your/repo --json my-runs.json
+cd tools
+blood run --release
+blood run --release -- --rounds 6 --repo /path/to/your/repo --json my-runs.json
 ```
 
-`make bench` runs only the synthetic fixtures. `--repo` adds a temporary clone of the supplied repository’s current `HEAD`. To compare two releases, save the old executable as `git-sap` in another directory and pass `--baseline /path/to/old/git-sap`. The [saved results](../benchmarks.json) include both binary checksums.
+The default run covers only the synthetic fixtures. `--repo` adds a temporary clone of the supplied repository’s current `HEAD`. To compare two releases, save the old executable as `git-sap` in another directory and pass `--baseline /path/to/old/git-sap`. Choose a new file for `--json`. The [saved results](../benchmarks.json) include both binary checksums.
 
-The [harness](../bench.py) uses deterministic pseudorandom file contents and the same Mac, Git, Blood and APFS allocation method as the [Twig comparison](../twig-results/README.md). It starts a fresh process for every command, checks the source and destination and rejects Sap runs that fall back or share nothing. Filesystem caches stay warm. The initial `playground` run took 652 ms and was excluded. Measured runs ranged from 594 to 634 ms.
+The [harness](../tools/bench/local.blood) uses deterministic pseudorandom file contents and the same APFS allocation method as the [Twig comparison](../twig-results/README.md). It starts a fresh process for every command, checks the source and destination and rejects Sap runs that fall back or share nothing. Filesystem caches stay warm. The initial `playground` run took 652 ms and was excluded. Measured runs ranged from 594 to 634 ms.

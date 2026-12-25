@@ -69,20 +69,31 @@ priv fn verify_clone(job: Job, dest: str, oid: [u8], mode: u16, mut buffer: std.
     .Some(Clone { id: job.id, stat, refresh: blob is .RefreshText })
 }
 
+// The plan groups files by directory. Split it into one contiguous section
+// per worker and take turns across sections so adjacent claims tend to land
+// in different directories. The first `files % workers` sections get one
+// extra file. A single shared cursor keeps faster workers pulling more work.
+priv fn job_index(claim: u64, files: u64, workers: u64) -> u64 {
+    let section = claim % workers
+    let start = section * (files / workers) + std.num.min(section, files % workers)
+    start + claim / workers
+}
+
 // Workers pull the next available file as they finish. Only the caller
 // touches the index; every worker has its own bounded scratch space.
 priv fn batch(repo: Repo, stage: Stage, entries: Vec<Entry>, index: [u8], ids: Vec<Job>, mask: u16,
-              cursor: std.sync.Atomic<u64>, profile: bool)
+              cursor: std.sync.Atomic<u64>, workers: u64, profile: bool)
     -> Vec<Clone> needs { std.os.Libc, Linux, std.sys.Stdio }
     fails { Problem, std.os.Errno } {
     let clock = timer(profile)
     let cloning: u64 = 0
-    let width = repo.head.len() / 2
+    let width = repo.commit.len() / 2
     let buffer = std.bytes.Bytes.new()
     let kept: Vec<Clone> = []
     loop {
-        let i = cursor.fetch_add(1, .Relaxed)
-        if i >= ids.len() { break }
+        let claim = cursor.fetch_add(1, .Relaxed)
+        if claim >= ids.len() { break }
+        let i = job_index(claim, ids.len(), workers)
         let id = ids[i].id
         let path: view str = entries[id].path
         let dest = "${stage.tree}/$path"
@@ -118,32 +129,32 @@ priv fn attributes(stage: Stage, entries: Vec<Entry>) -> str
     feed(staged(stage, ["check-attr", "--cached", "--all", "-z", "--stdin"]), paths)?
 }
 
-// Build the private index from `commit`, which may differ from HEAD. Donor
-// files come from the source worktree either way: verification against the
-// commit's blob IDs decides what can be shared and what Git must write.
-priv fn prepare(repo: Repo, commit: str, stage: Stage, watcher: std.sys.SignalWatcher, mut timings: Timer, reserve: bool)
+@derive(Copy)
+priv enum Preparation { Normal, WithIncludes, Spare }
+
+priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut timings: Timer, purpose: Preparation)
     -> Counts needs { Checkout }
     fails { Problem, std.sys.IoError, Cancelled } {
     std.sys.Fs.create_dir(stage.tree)?
     let mask = std.sys.Fs.stat(stage.tree)?.mode & 0o777
-    let _ = capture(staged(stage, ["read-tree", commit.clone()]))?
+    let _ = capture(staged(stage, ["read-tree", repo.commit.clone()]))?
     mark(mut timings, "read-tree")
     let index = std.bytes.Bytes.from_vec(std.sys.Fs.read(stage.index)?)
-    let width = repo.head.len() / 2
+    let width = repo.commit.len() / 2
     let entries = inventory(index, width)?
     mark(mut timings, "inventory")
     let attrs = attributes(stage, entries)?
     let policy = conversions(attrs)?
     mark(mut timings, "attributes")
     let ids = plan(stage, entries, policy)?
-    let workers = std.num.min(std.tasks.Tasks.width(), 8)
+    let workers = std.num.min(std.tasks.Tasks.width(), ids.len())
     check_signal(watcher)?
     mark(mut timings, "plan")
     let profile = timings.on
     let cursor = std.sync.Atomic.new(0u64)
-    let jobs = Vec.filled(std.num.min(workers, ids.len()), 0u64)
+    let jobs = Vec.filled(workers, 0u64)
     let results: Vec<Result<Vec<Clone>, Problem>> = std.tasks.par_map(jobs.view_of()) { _ =>
-        try { .Ok(batch(repo, stage, entries, index, ids, mask, cursor, profile)?) } catch {
+        try { .Ok(batch(repo, stage, entries, index, ids, mask, cursor, workers, profile)?) } catch {
             std.os.Errno { code } => .Err(Problem { why: "cannot verify clone (errno $code)" }),
             Problem { why } => .Err(Problem { why }),
         }
@@ -165,7 +176,9 @@ priv fn prepare(repo: Repo, commit: str, stage: Stage, watcher: std.sys.SignalWa
             }
         }
     }
-    if count == 0 { fail Problem { why: "no reusable regular files" } }
+    // Even when Git must write every tracked file, Sap can still clone
+    // the requested ignored directories into this stage.
+    if count == 0 && !(purpose is .WithIncludes) { fail Problem { why: "no reusable regular files" } }
     let paths = std.bytes.Bytes.new()
     for i in 0..entries.len() {
         if !shared[i] {
@@ -187,13 +200,13 @@ priv fn prepare(repo: Repo, commit: str, stage: Stage, watcher: std.sys.SignalWa
     mark(mut timings, "write")
     let _ = capture(staged(stage, ["update-index", "--really-refresh", "--force-write-index"]))?
     mark(mut timings, "refresh")
-    let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", commit.clone(), "--"]))?
+    let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?
     mark(mut timings, "diff-index")
     let bulk: u64 = 0
     for job in ids {
         if job.cloned { bulk += 1 }
     }
     let counts = Counts { shared: count, total: entries.len(), bulk }
-    if reserve { seal(repo, stage, entries, attrs, counts)? }
+    if purpose is .Spare { seal(repo, stage, entries, attrs, counts)? }
     counts
 }
