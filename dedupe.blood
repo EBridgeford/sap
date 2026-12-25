@@ -1,0 +1,201 @@
+namespace sap
+
+// FIDEDUPERANGE asks the kernel to compare two ranges byte for byte and to
+// share the source's extents only when they are identical. Sap hashes nothing
+// here, and neither file's contents change. The kernel accepts a destination
+// opened read-only on Linux 7.3 (checked on btrfs), so no write access is needed.
+priv const FIDEDUPERANGE: u64 = 0xC0189436
+priv const DEDUPE_MAX: u64 = 16 * 1024 * 1024
+priv const DEDUPE_HEADER: u64 = 24
+priv const DEDUPE_INFO: u64 = 32
+priv const DEDUPE_SAME: i32 = 0
+priv const DEDUPE_DIFFERS: i32 = 1
+
+@derive(Copy)
+priv struct Tally { shared: u64, bytes: u64, differ: u64, skipped: u64 }
+
+priv fn summary(t: Tally) -> str {
+    "dedupe: ${t.shared} files shared, ${t.bytes} bytes, ${t.differ} differ, ${t.skipped} skipped"
+}
+
+priv fn open_read(path: str) -> Option<std.os.Fd> needs { Linux } {
+    let opened = try open_strict(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)
+    let .Ok(fd) = move opened else { return .None }
+    .Some(fd)
+}
+
+// Only regular files count. Symlinks and other entries never reach here.
+priv fn size_of(fd: std.os.BorrowedFd) -> Option<u64> needs { std.os.Libc } {
+    let stat = fd.fstat() catch { std.os.Errno { .. } => return .None }
+    let meta = std.sys.stat_meta(stat)
+    if meta.kind is .File { .Some(meta.len) } else { .None }
+}
+
+// One FIDEDUPERANGE call for one destination. Returns the bytes shared and
+// the kernel's status for that destination: 0 shared, 1 differs, or -errno.
+priv fn share_range(src: std.os.BorrowedFd, dst: std.os.BorrowedFd, at: u64, len: u64)
+    -> (u64, i32) needs { Linux } {
+    let arg: [u8; 56] = [0; 56]
+    std.bytes.store_u64_le_slice(mut arg, 0, at)
+    std.bytes.store_u64_le_slice(mut arg, 8, len)
+    std.bytes.store_u16_le_slice(mut arg, 16, 1)
+    std.bytes.store_u64_le_slice(mut arg, DEDUPE_HEADER, dst.raw_fd().to_u64())
+    std.bytes.store_u64_le_slice(mut arg, DEDUPE_HEADER + 8, at)
+    let _ = Linux.dedupe_range(src.raw_fd(), FIDEDUPERANGE, mut arg) catch {
+        std.os.Errno { code } => return (0, -code),
+    }
+    let status = std.bytes.load_u32_le(arg, DEDUPE_HEADER + 24).to_i32()
+    (std.bytes.load_u64_le(arg, DEDUPE_HEADER + 16), status)
+}
+
+// A file is shared only when every chunk is. A chunk that differs stops the
+// file: the kernel compared the bytes and refused, so nothing changed.
+priv fn share_file(donor: str, dest: str, mut t: Tally) -> Tally needs { Linux, std.os.Libc } {
+    let .Some(src) = open_read(donor) else {
+        t.skipped += 1
+        return t
+    }
+    defer std.os.close_quiet(move src)
+    let .Some(dst) = open_read(dest) else {
+        t.skipped += 1
+        return t
+    }
+    defer std.os.close_quiet(move dst)
+    let .Some(size) = size_of(src.borrow()) else {
+        t.skipped += 1
+        return t
+    }
+    let .Some(other) = size_of(dst.borrow()) else {
+        t.skipped += 1
+        return t
+    }
+    if size == 0 || size != other {
+        t.skipped += 1
+        return t
+    }
+    let at: u64 = 0
+    while at < size {
+        let (done, status) = share_range(src.borrow(), dst.borrow(), at, std.num.min(size - at, DEDUPE_MAX))
+        t.bytes += done
+        if status == DEDUPE_DIFFERS {
+            t.differ += 1
+            return t
+        }
+        if status != DEDUPE_SAME || done == 0 {
+            t.skipped += 1
+            return t
+        }
+        at += done
+    }
+    t.shared += 1
+    t
+}
+
+// Workers pull the next path as they finish, as in checkout.blood.
+priv fn share_batch(donor: str, dest: str, paths: Vec<str>, cursor: std.sync.Atomic<u64>)
+    -> Tally needs { Linux, std.os.Libc } {
+    let t = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+    loop {
+        let i = cursor.fetch_add(1, .Relaxed)
+        if i >= paths.len() { break }
+        let path: view str = paths[i]
+        t = share_file("${donor}/${path}", "${dest}/${path}", mut t)
+    }
+    t
+}
+
+// Git lists each worktree as "worktree <path>" in NUL-separated records.
+// The main worktree is always first.
+priv fn worktree_paths() -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let listing = capture(git(["worktree", "list", "--porcelain", "-z"]))?
+    let paths: Vec<str> = []
+    for record in listing.split("\0") {
+        if record.starts_with("worktree ") { paths.push(record[9..record.len()].clone()) }
+    }
+    paths
+}
+
+priv fn main_worktree() -> str needs { Checkout } fails { Problem, std.sys.IoError } {
+    let paths = worktree_paths()?
+    if paths.is_empty() { inspect(".")?.root } else { paths[0].clone() }
+}
+
+// Share every tracked regular file of `dest` with `donor`. Git's index
+// lists the paths. Only regular files with mode 100644 or 100755 at stage 0
+// are candidates; symlinks and gitlinks are not.
+priv fn dedupe_tree(dest: str, donor: str) -> Tally needs { Checkout } fails { Problem, std.sys.IoError } {
+    let listing = capture(git(["-C", dest.clone(), "ls-files", "-z", "-s"]))?
+    let paths: Vec<str> = []
+    for record in listing.split("\0") {
+        if record.is_empty() { continue }
+        let bytes: [u8] = record
+        let tab: u64 = record.len()
+        for i in 0..bytes.len() {
+            if bytes[i] == '\t' {
+                tab = i
+                break
+            }
+        }
+        if tab == record.len() { fail Problem { why: "unexpected Git index listing" } }
+        let header = record[0..tab].clone()
+        if (header.starts_with("100644 ") || header.starts_with("100755 ")) && header.ends_with(" 0") {
+            paths.push(record[tab + 1..record.len()].clone())
+        }
+    }
+    let total = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+    if paths.is_empty() { return total }
+    let workers = std.num.min(std.tasks.Tasks.width(), 8)
+    let jobs = Vec.filled(std.num.min(workers, paths.len()), 0u64)
+    let cursor = std.sync.Atomic.new(0u64)
+    let results: Vec<Tally> = std.tasks.par_map(jobs.view_of()) { _ =>
+        share_batch(donor.clone(), dest.clone(), paths, cursor)
+    }
+    for part in move results {
+        total.shared += part.shared
+        total.bytes += part.bytes
+        total.differ += part.differ
+        total.skipped += part.skipped
+    }
+    total
+}
+
+// `git sap dedupe [<worktree> [<donor>]]`
+priv fn dedupe_command(args: Vec<str>) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
+    if args.len() > 2 { fail Problem { why: "usage: git sap dedupe [<worktree> [<donor>]]" } }
+    let target = inspect(if args.is_empty() { "." } else { args[0].clone() })?
+    let donor = if args.len() == 2 { inspect(args[1].clone())?.root } else { main_worktree()? }
+    if donor == target.root { fail Problem { why: "donor and worktree are the same checkout; name a donor" } }
+    let stats = dedupe_tree(target.root, donor)?
+    std.sys.Stdio.eprintln("sap: ${summary(stats)}")
+    0
+}
+
+priv fn known_worktrees() -> Option<Vec<str>> needs { Checkout } {
+    try { .Some(worktree_paths()?) } catch {
+        Problem { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// After a successful fallback `worktree add`, share the new checkout with the
+// worktree this command ran from. Nothing here can fail the add: problems
+// are reported and the add's status is kept.
+priv fn share_added(before: Vec<str>) needs { Checkout } {
+    try {
+        let seen: Set<str> = Set.new()
+        for path in before { let _ = seen.insert(path.clone()) }
+        let added: Vec<str> = []
+        for path in worktree_paths()? {
+            if !seen.contains(path.clone()) { added.push(path.clone()) }
+        }
+        if added.len() != 1 {
+            trace("dedupe skipped: ${added.len()} new worktrees")
+        } else {
+            let donor = inspect(".")?.root
+            trace(summary(dedupe_tree(added[0].clone(), donor)?))
+        }
+    } catch {
+        Problem { why } => std.sys.Stdio.eprintln("sap: dedupe skipped: $why"),
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("sap: dedupe skipped: $path: ${kind.message()}"),
+    }
+}

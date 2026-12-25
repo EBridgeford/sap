@@ -57,6 +57,7 @@ Add `~/.local/bin` to your shell’s `PATH` to use `git-sap` in new terminals. T
 | List worktrees | `git sap list` |
 | Remove a worktree and keep its branch | `git sap remove ../login` |
 | Reopen that branch in a worktree | `git sap new ../login fix/login` |
+| Share unchanged files with a Git-written checkout (Linux) | `git sap dedupe ../login` |
 
 `git sap add` is an alias for `new`. Each checkout is an ordinary Git worktree. Git handles `list` and `remove`, including its usual checks for uncommitted changes.
 
