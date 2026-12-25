@@ -17,12 +17,18 @@ priv fn object_id(e: Entry, data: [u8], width: u64) -> [u8] from { data } {
 }
 
 priv fn safe_path(path: str) -> bool {
-    for part in path.split("/") {
+    let bytes: [u8] = path
+    let start = 0u64
+    loop {
+        // A slash is always a UTF-8 boundary. Keep empty components visible.
+        let stop = std.bytes.find_byte(bytes, start, bytes.len(), '/')
+        let part = path[start..stop]
         if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
             return false
         }
+        if stop == bytes.len() { return true }
+        start = stop + 1
     }
-    true
 }
 
 priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
@@ -32,10 +38,14 @@ priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
     }
     let count = std.bytes.load_u32_be(data, 8).to_u64()
     let end = data.len() - hash_len
-    let entries: Vec<Entry> = []
+    // Bound the count before reserving space. Each entry needs its fixed
+    // fields, object ID, at least one path byte and a terminating NUL.
+    let header = 42 + hash_len
+    if count > (end - 12) / (header + 2) { fail Problem { why: "truncated index" } }
+    let entries: Vec<Entry> = Vec.with_capacity(count)
     let offset: u64 = 12
     for _ in 0..count {
-        let start = offset + 42 + hash_len
+        let start = offset + header
         if start >= end { fail Problem { why: "truncated index" } }
         let flags = std.bytes.load_u16_be(data, start - 2)
         let stop = start + flags.to_u64()

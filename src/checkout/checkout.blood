@@ -8,7 +8,7 @@ priv struct Policy {
 }
 
 priv fn conversions(text: str) -> Policy fails { Problem } {
-    let fields = text.split("\0")
+    let fields = text.split_views("\0")
     let policy = Policy { text: Set.new(), checkout: Set.new() }
     if fields.len() % 3 != 1 || !fields[fields.len() - 1].is_empty() {
         fail Problem { why: "invalid Git attribute response" }
@@ -18,11 +18,9 @@ priv fn conversions(text: str) -> Policy fails { Problem } {
         let value = fields[3 * i + 2]
         match fields[3 * i + 1] {
             "filter" => fail Problem { why: "checkout filter" },
-            "text" => {
-                if value != "unset" { let _ = policy.text.insert(path.clone()) }
-            },
-            "eol" if value == "lf" => { let _ = policy.text.insert(path.clone()) },
-            "eol" | "crlf" | "ident" | "working-tree-encoding" => { let _ = policy.checkout.insert(path.clone()) },
+            "text" if value != "unset" => { let _ = policy.text.insert_str_view(path) },
+            "eol" if value == "lf" => { let _ = policy.text.insert_str_view(path) },
+            "eol" | "crlf" | "ident" | "working-tree-encoding" => { let _ = policy.checkout.insert_str_view(path) },
             _ => {},
         }
     }
@@ -98,12 +96,10 @@ priv fn batch(repo: Repo, stage: Stage, entries: Vec<Entry>, index: [u8], ids: V
         let path: view str = entries[id].path
         let dest = "${stage.tree}/$path"
         let mode = entries[id].mode & mask
-        if !ids[i].cloned {
-            let start = if profile { std.perf.now_ns() } else { 0 }
-            let copied = clone_file("${repo.root}/$path", dest)?
-            if profile { cloning += std.perf.now_ns() - start }
-            if !copied { continue }
-        }
+        let start = if profile { std.perf.now_ns() } else { 0 }
+        let copied = clone_file("${repo.root}/$path", dest)?
+        if profile { cloning += std.perf.now_ns() - start }
+        if !copied { continue }
         let oid = object_id(entries[id], index, width)
         if verify_clone(ids[i], dest, oid, mode, mut buffer)? is .Some(file) {
             kept.push(file)
@@ -117,11 +113,12 @@ priv fn batch(repo: Repo, stage: Stage, entries: Vec<Entry>, index: [u8], ids: V
 }
 
 @derive(Copy)
-priv struct Counts { shared: u64, total: u64, bulk: u64 }
+priv struct Counts { shared: u64, total: u64 }
 
 priv fn attributes(stage: Stage, entries: Vec<Entry>) -> str
     needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    let paths = std.bytes.Bytes.new()
+    let size = entries.fold(0u64) { total, entry => total + entry.path.len() + 1 }
+    let paths = std.bytes.Bytes.with_capacity(size)
     for entry in entries {
         paths.push_str(entry.path)
         paths.push_byte(0)
@@ -164,10 +161,7 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
     let shared = Vec.filled(entries.len(), false)
     let count: u64 = 0
     for result in move results {
-        let files = match move result {
-            .Ok(verified) => verified,
-            .Err(e) => fail e,
-        }
+        let files = result?
         for file in files {
             shared[file.id] = true
             count += 1
@@ -202,11 +196,7 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
     mark(mut timings, "refresh")
     let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?
     mark(mut timings, "diff-index")
-    let bulk: u64 = 0
-    for job in ids {
-        if job.cloned { bulk += 1 }
-    }
-    let counts = Counts { shared: count, total: entries.len(), bulk }
+    let counts = Counts { shared: count, total: entries.len() }
     if purpose is .Spare { seal(repo, stage, entries, attrs, counts)? }
     counts
 }

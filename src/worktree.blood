@@ -15,45 +15,50 @@ priv fn check_signal(watcher: std.sys.SignalWatcher)
     }
 }
 
-priv struct Warming { allowed: bool, command: str }
+// A configured hook still needs a matching private watch record.
+priv enum Warming { Disabled, Available, Configured(str) }
+
+// Git can return a bare key or a multiline value. Neither can enable a
+// hook or satisfy a setting that requires a single value.
+priv fn config_pair(pair: str) -> (view str, Option<view str>) from { pair } {
+    let fields = pair.split_views("\n")
+    let value: Option<view str> = if fields.len() == 2 { .Some(fields[1]) } else { .None }
+    (fields[0], value)
+}
+
+// Git runs reference-transaction hooks during registration. Other hook
+// events and unknown checkout settings require Git's ordinary checkout.
+priv fn compatible_setting(key: str, value: str) -> bool {
+    match key {
+        "core.eol" => value == "lf" || value == "native",
+        "core.autocrlf" | "core.sparsecheckout" | "worktree.guessremote" =>
+            std.text.eq_ignore_ascii_case(value, "false"),
+        _ => key.starts_with("hook.") && key.ends_with(".event") && value == "reference-transaction",
+    }
+}
 
 priv fn check_config(text: str) -> Warming fails { Problem } {
-    let active = false
+    let ref_event = false
     let hook_enabled = true
-    let command = ""
+    let hook: Warming = .Available
     let symlinks = true
-    for pair in text.split("\0") {
+    for pair in text.split_views("\0") {
         if pair.is_empty() { continue }
-        let fields = pair.split("\n")
-        let key = fields[0]
-        if key == "hook.sap-prewarm.enabled" {
-            hook_enabled = fields.len() == 2 && std.text.eq_ignore_ascii_case(fields[1], "true")
-            continue
+        let (key, value) = config_pair(pair)
+        let enabled = value is .Some(v) && std.text.eq_ignore_ascii_case(v, "true")
+        match (key, value) {
+            ("core.repositoryformatversion", _) => {},
+            ("core.symlinks", _) => symlinks = enabled,
+            ("hook.sap-prewarm.enabled", _) => hook_enabled = enabled,
+            ("hook.sap-prewarm.command", .Some(cmd)) if !cmd.is_empty() => hook = .Configured(cmd.to_owned()),
+            ("hook.sap-prewarm.command", _) => hook = .Available,
+            ("hook.sap-prewarm.event", .Some("reference-transaction")) => ref_event = true,
+            (_, .Some(v)) if compatible_setting(key, v) => {},
+            _ => fail Problem { why: "Git configuration: $key" },
         }
-        if key == "hook.sap-prewarm.command" {
-            command = if fields.len() == 2 { fields[1].clone() } else { "" }
-            continue
-        }
-        // Git still performs the ref transaction, including all its hooks.
-        // Keep delegating checkouts with other configured hook events.
-        if key.starts_with("hook.") && key.ends_with(".event") && fields.len() == 2
-            && fields[1] == "reference-transaction" {
-            if key == "hook.sap-prewarm.event" { active = true }
-            continue
-        }
-        if key == "core.symlinks" {
-            symlinks = fields.len() == 2 && std.text.eq_ignore_ascii_case(fields[1], "true")
-            continue
-        }
-        if key == "core.repositoryformatversion" { continue }
-        if key == "core.eol" && fields.len() == 2 && (fields[1] == "lf" || fields[1] == "native") { continue }
-        if fields.len() == 2 && (key == "core.autocrlf" || key == "core.sparsecheckout"
-            || key == "worktree.guessremote") && std.text.eq_ignore_ascii_case(fields[1], "false") {
-            continue
-        }
-        fail Problem { why: "Git configuration: $key" }
     }
-    Warming { allowed: symlinks && hook_enabled, command: if active { move command } else { "" } }
+    if !symlinks || !hook_enabled { return .Disabled }
+    if ref_event { move hook } else { .Available }
 }
 
 priv fn source(start: Start = .Head) -> (Repo, Warming)
@@ -72,7 +77,7 @@ priv fn source(start: Start = .Head) -> (Repo, Warming)
         fail Problem { why: "post-checkout hook or per-worktree config" }
     }
     let warming = check_config(config)?
-    if enabled("SAP_NO_POOL") || enabled("SAP_NO_BULK") || enabled("SAP_NO_CLONE") { warming.allowed = false }
+    if enabled("SAP_NO_POOL") || enabled("SAP_NO_CLONE") { warming = .Disabled }
     (repo, warming)
 }
 
@@ -85,7 +90,7 @@ priv fn preflight(req: Request) -> (Repo, Warming)
     // the first reflink with EXDEV and the whole request goes to Git.
     let destination = std.sys.Fs.resolve(req.path)?
     if req.start is .InferBranch {
-        let name = std.path.file_name(destination) ?? ""
+        let name = std.path.file_name_view(destination) ?? ""
         let branch = output(git(["show-ref", "--verify", "--quiet", "refs/heads/$name"]))?
         if exit_code(branch.status) != 1 { fail Problem { why: "existing or ambiguous branch" } }
     }
@@ -100,15 +105,13 @@ priv fn scratch(repo: Repo, dest: str) -> Stage needs { std.sys.Fs, std.sys.Env,
     let dir = "${repo.admin}/sap-stage-$pid-$nonce"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     let stage = stage_at(repo, dir)
-    let outer = "${std.path.parent(dest) ?? "/"}/.sap-stage-$pid-$nonce"
-    std.sys.Fs.create_dir_mode(outer, 0o700) catch {
-        e => {
-            discard(stage)
-            fail e
-        },
+    let outer = "${std.path.parent_view(dest) ?? "/"}/.sap-stage-$pid-$nonce"
+    {
+        errdefer discard(stage)
+        std.sys.Fs.create_dir_mode(outer, 0o700)?
     }
     stage.tree = "$outer/tree"
-    stage.outer = outer
+    stage.outer = .Some(move outer)
     stage
 }
 
@@ -118,15 +121,17 @@ priv fn stage_at(repo: Repo, dir: str) -> Stage needs { std.sys.Env } {
         if key != "GIT_INDEX_FILE" { env.push("$key=$value") }
     }
     env.push("GIT_INDEX_FILE=$dir/index")
-    Stage { dir: dir.clone(), outer: "", tree: "$dir/tree", index: "$dir/index", admin: repo.admin.clone(), env }
+    Stage { dir: dir.clone(), outer: .None, tree: "$dir/tree", index: "$dir/index", admin: repo.admin.clone(), env }
 }
 
 priv fn discard(stage: Stage) needs { std.sys.Fs, std.sys.Stdio } {
-    for dir in [stage.dir.clone(), stage.outer.clone()] {
-        if dir.is_empty() { continue }
-        std.sys.Fs.remove_tree(dir) catch {
-            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained $dir: ${kind.message()}"),
-        }
+    remove_stage_dir(stage.dir)
+    if stage.outer is .Some(outer) { remove_stage_dir(outer) }
+}
+
+priv fn remove_stage_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained $dir: ${kind.message()}"),
     }
 }
 
@@ -151,8 +156,12 @@ priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio
 priv fn install(repo: Repo, stage: Stage, dest: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Linux } fails { std.sys.IoError, Problem } {
     let target = inspect(dest)?
-    let admin_parent = std.path.parent(target.admin) ?? ""
-    if target.root != dest || target.common != repo.common || target.admin == repo.admin
+    let admin_parent = std.path.parent_view(target.admin) ?? ""
+    // Compare identities: Git can spell the same directory differently
+    // (case-insensitive directories, a symlinked parent).
+    let root = std.sys.Fs.lstat(dest)?
+    if !(root.kind is .Dir) || root.file_id() != std.sys.Fs.lstat(target.root)?.file_id()
+        || target.common != repo.common || target.admin == repo.admin
         || admin_parent != "${repo.common}/worktrees" || target.commit != repo.commit
         || !(std.sys.Fs.lstat("$dest/.git")?.kind is .File) {
         fail Problem { why: "registered checkout or HEAD changed during preparation" }
@@ -163,7 +172,10 @@ priv fn install(repo: Repo, stage: Stage, dest: str)
     }
     let path = one_line(link)?
     let back = if path.starts_with("/") { path } else { "${target.admin}/$path" }
-    if std.sys.Fs.resolve(back)? != "$dest/.git" {
+    let resolved = std.sys.Fs.resolve(back)?
+    let parent = std.path.parent_view(resolved) ?? ""
+    let name = std.path.file_name_view(resolved) ?? ""
+    if name != ".git" || std.sys.Fs.lstat(parent)?.file_id() != root.file_id() {
         fail Problem { why: "worktree registration points elsewhere" }
     }
     let index = "${target.admin}/index"
@@ -210,8 +222,10 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
     let watched = matching_branch(repo, warming)
     let stage = scratch(repo, dest)?
     mark(mut timings, "preflight")
-    let counts = try {
-        let spare: Option<(Stage, Counts)> = if watched.is_empty() { .None } else { take_spare(repo, stage, mut timings) }
+    let counts = {
+        // Only preparation failures can discard the stage unconditionally.
+        errdefer discard(stage)
+        let spare: Option<(Stage, Counts)> = if watched.is_some() { take_spare(repo, stage, mut timings) } else { .None }
         let ready = match move spare {
             .Some((claimed, counts)) => {
                 stage = move claimed
@@ -231,32 +245,28 @@ priv fn create(req: Request, args: Vec<str>, dirs: Vec<str>, watcher: std.sys.Si
         // Pass the original argument to Git for branch and upstream handling.
         if !dirs.is_empty() || req.start is .Revision(_) {
             if inspect(".", req.start)?.commit != repo.commit {
-                let rev = if req.start is .Revision(name) { name.clone() } else { "HEAD" }
+                let rev: view str = if req.start is .Revision(name) { name } else { "HEAD" }
                 fail Problem { why: "$rev moved during preparation" }
             }
             mark(mut timings, "revision")
         }
         check_signal(watcher)?
         ready
-    } catch {
-        e => {
-            discard(stage)
-            fail e
-        },
     }
     // Handle every failure here. An error escaping this boundary would
     // allow a second `worktree add` against a possibly registered path.
+    let inspect_paths = if stage.outer is .Some(outer) { "$dest, ${stage.dir} and $outer" } else { "$dest and ${stage.dir}" }
     let status = registered(repo, stage, dest, args, counts, mut timings) catch {
         Problem { why } => {
-            std.sys.Stdio.eprintln("sap: $why. Inspect $dest, ${stage.dir} and ${stage.outer} before retrying.")
+            std.sys.Stdio.eprintln("sap: $why. Inspect $inspect_paths before retrying.")
             1
         },
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $dest, ${stage.dir} and ${stage.outer} before retrying.")
+            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $inspect_paths before retrying.")
             1
         },
     }
-    if status == 0 && !watched.is_empty() { replenish(watched) }
+    if status == 0 && watched is .Some(ref) { replenish(ref) }
     status
 }
 

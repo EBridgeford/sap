@@ -105,8 +105,8 @@ priv fn share_batch(donor: str, dest: str, paths: Vec<str>, cursor: std.sync.Ato
 priv fn worktree_paths() -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let listing = capture(git(["worktree", "list", "--porcelain", "-z"]))?
     let paths: Vec<str> = []
-    for record in listing.split("\0") {
-        if record.starts_with("worktree ") { paths.push(record[9..].clone()) }
+    for record in listing.split_views("\0") {
+        if (try record.strip_prefix("worktree ")) is .Ok(path) { paths.push(move path) }
     }
     paths
 }
@@ -122,7 +122,7 @@ priv fn main_worktree() -> str needs { Checkout } fails { Problem, std.sys.IoErr
 priv fn dedupe_tree(dest: str, donor: str) -> Tally needs { Checkout } fails { Problem, std.sys.IoError } {
     let listing = capture(git(["-C", dest.clone(), "ls-files", "-z", "-s"]))?
     let paths: Vec<str> = []
-    for record in listing.split("\0") {
+    for record in listing.split_views("\0") {
         if record.is_empty() { continue }
         let tab = std.bytes.find_byte(record, 0, record.len(), '\t')
         if tab == record.len() { fail Problem { why: "unexpected Git index listing" } }
@@ -166,8 +166,11 @@ priv fn known_worktrees() -> Option<Vec<str>> needs { Checkout } {
 // are reported and the add's status is kept.
 priv fn share_added(before: Vec<str>) needs { Checkout } {
     try {
-        let seen: Set<str> = Set.new()
-        for path in before { let _ = seen.insert(path.clone()) }
+        let seen: Set<view str> = Set.with_capacity(before.len())
+        for path in before {
+            let known: view str = path
+            let _ = seen.insert(move known)
+        }
         let after = worktree_paths()?
         let added = [path.clone() for path in after if !seen.contains(path)]
         if added.len() != 1 {

@@ -12,59 +12,49 @@ priv fn ancestors(root: str, groups: Map<str, Vec<u64>>) -> Set<str>
         for i in 0..bytes.len() {
             if bytes[i] != '/' { continue }
             if levels.len() == depth { levels.push([]) }
-            let path = dir[0..i].clone()
-            if parents.insert(path.clone()) { levels[depth].push("$root/$path") }
+            let path = dir[0..i]
+            if parents.insert_str_view(path) { levels[depth].push("$root/$path") }
             depth += 1
         }
     }
-    for level in levels {
-        let results = std.tasks.par_map_dynamic(level.view_of(), 1) { path =>
-            try std.sys.Fs.create_dir(path)
-        }
-        for result in move results {
-            if move result is .Err(err) { fail err }
-        }
-    }
+    for level in levels { create_dirs(level)? }
     parents
 }
 
+priv fn create_dirs(paths: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let results = std.tasks.par_map_dynamic(paths.view_of(), 1) { path =>
+        try std.sys.Fs.create_dir(path)
+    }
+    for result in move results { result? }
+}
+
 @derive(Copy)
-priv struct Job { id: u64, cloned: bool, text: bool }
+priv struct Job { id: u64, text: bool }
 
 // Linux has no directory reflink (APFS can clone a flat directory in one
-// fclonefileat call), so every eligible file is cloned individually.
+// fclonefileat call), so every eligible file is cloned individually. Jobs
+// stay grouped by directory for job_index.
 priv fn plan(stage: Stage, entries: Vec<Entry>, policy: Policy)
-    -> Vec<Job> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem } {
+    -> Vec<Job> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let groups: Map<str, Vec<u64>> = Map.new()
     for i in 0..entries.len() {
         let path: view str = entries[i].path
-        let base = std.path.file_name(path) ?? ""
+        let base = std.path.file_name_view(path) ?? ""
         if entries[i].mode == 0 || std.text.eq_ignore_ascii_case(base, ".gitattributes")
             || policy.checkout.contains(path) { continue }
-        let dir = std.path.parent(path) ?? ""
-        groups.push_entry(move dir, i)
+        let dir = std.path.parent_view(path) ?? ""
+        let group = groups.ensure_str(dir, [])
+        groups.push_at(group, i)
     }
     let parents = ancestors(stage.tree, groups)?
-    let groups_list = groups.into_entries()
-    let results: Vec<Result<bool, Problem>> = std.tasks.par_map_dynamic(groups_list.view_of(), 1) { group =>
-        let (dir, ids) = group
-        try {
-            if !dir.is_empty() && !parents.contains(dir) {
-                std.sys.Fs.create_dir("${stage.tree}/$dir")?
-            }
-            .Ok(false)
-        } catch {
-            std.sys.IoError { path, kind } => .Err(Problem { why: "$path: ${kind.message()}" }),
-        }
+    let leaves: Vec<str> = []
+    for dir in groups.keys_view() {
+        if !dir.is_empty() && !parents.contains(dir) { leaves.push("${stage.tree}/$dir") }
     }
+    create_dirs(leaves)?
     let jobs: Vec<Job> = Vec.with_capacity(entries.len())
-    for i in 0..results.len() {
-        let cloned = match results[i] {
-            .Ok(ok) => ok,
-            .Err(e) => fail e.clone(),
-        }
-        let (_, ids) = groups_list[i]
-        for id in ids { jobs.push(Job { id, cloned, text: policy.text.contains(entries[id].path) }) }
+    for ids in groups.values_view() {
+        for id in ids { jobs.push(Job { id, text: policy.text.contains(entries[id].path) }) }
     }
     jobs
 }

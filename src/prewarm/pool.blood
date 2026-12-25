@@ -8,7 +8,7 @@ priv fn small_text(path: str) -> str needs { std.sys.Fs } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 8192) catch {
         std.sys.IoError { .. } => return "",
     }
-    data.to_str() ?? ""
+    data.into_str() ?? ""
 }
 
 priv fn owned_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
@@ -45,6 +45,7 @@ priv fn claim(repo: Repo, outer: Stage, mut timings: Timer)
     trace("prewarmed checkout")
     // Installation uses the claimed tree and index, then discards the outer dir.
     stage.dir = outer.dir.clone()
+    stage.outer = outer.outer.clone()
     .Some((stage, counts))
 }
 
@@ -92,7 +93,7 @@ priv fn start_worker(watched: str)
 }
 
 priv fn replenish(watched: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if enabled("SAP_NO_POOL") || enabled("SAP_NO_BULK") || enabled("SAP_NO_CLONE") { return }
+    if enabled("SAP_NO_POOL") || enabled("SAP_NO_CLONE") { return }
     start_worker(watched) catch {
         std.sys.IoError { kind, .. } => trace("unable to start prewarming: ${kind.message()}"),
     }
@@ -100,7 +101,7 @@ priv fn replenish(watched: str) needs { std.sys.Env, std.sys.Process, std.sys.St
 
 // Only writers use building-*/retired. Rename a stale slot out of the
 // reader's reach before removing it. Also reclaim the old multi-slot layout.
-priv fn prune(root: str, keep: str) needs { std.sys.Fs, Linux, std.os.Libc }
+priv fn prune(root: str, keep: Option<str>) needs { std.sys.Fs, Linux, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let retired = "$root/retired"
     for entry in std.sys.Fs.list(root)? {
@@ -110,7 +111,7 @@ priv fn prune(root: str, keep: str) needs { std.sys.Fs, Linux, std.os.Libc }
     if owned_dir(retired) { std.sys.Fs.remove_tree(retired)? }
     for i in 0..3 {
         let slot = "$root/slot-$i"
-        if i == 0 && !keep.is_empty() && available(slot, keep) { continue }
+        if i == 0 && keep is .Some(commit) && available(slot, commit) { continue }
         if owned_dir(slot) {
             publish(slot, retired) catch {
                 e => {
@@ -129,16 +130,16 @@ priv fn prune(root: str, keep: str) needs { std.sys.Fs, Linux, std.os.Libc }
 priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
     needs { Checkout } fails { Problem, std.sys.IoError, Cancelled } {
     let (repo, settings) = source()?
-    if root != pool_dir(repo) || active_ref(root, settings) != watched {
+    if root != pool_dir(repo) || !watches(root, settings, watched) {
         fail Problem { why: "prewarming configuration changed" }
     }
-    let tip = branch_tip(watched)?
-    prune(root, tip)?
-    if tip.is_empty() { fail Problem { why: "local branch $watched no longer exists" } }
+    let current_tip = branch_tip(watched)?
+    prune(root, current_tip)?
+    let .Some(tip) = move current_tip else { fail Problem { why: "local branch $watched no longer exists" } }
     let slot = "$root/slot-0"
     if available(slot, tip) { return }
     if std.sys.Fs.exists(slot)? { fail Problem { why: "unrecognized spare directory: $slot" } }
-    repo.commit = tip.clone()
+    repo.commit = move tip
     let (pid, nonce) = std.sys.Fs.temp_seed("building")
     let building = "$root/building-$pid-$nonce"
     make_private(building)?
@@ -148,7 +149,8 @@ priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
     let _ = prepare(repo, stage, watcher, mut timings, .Spare)?
     check_signal(watcher)?
     let (current, setting) = source()?
-    if current.common != repo.common || active_ref(root, setting) != watched || branch_tip(watched)? != tip {
+    if current.common != repo.common || !watches(root, setting, watched)
+        || branch_tip(watched)? != .Some(move repo.commit) {
         fail Problem { why: "branch or configuration changed during prewarming" }
     }
     publish(building, slot)?
@@ -157,7 +159,7 @@ priv fn maintain(root: str, watched: str, watcher: std.sys.SignalWatcher)
 priv fn refill(watched: str) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
     let (repo, settings) = source()?
     let root = pool_dir(repo)
-    if watched.is_empty() || active_ref(root, settings) != watched { return 0 }
+    if !watches(root, settings, watched) { return 0 }
     let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
     defer watcher.close()?
     try {

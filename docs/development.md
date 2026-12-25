@@ -104,9 +104,8 @@ The private spare lives in `sap-pool-v1` under Git’s common directory, shared 
 Sap targets trusted local repositories on Apple Silicon Macs. It uses copy-on-write clones, so the two checkouts have distinct files. No background service or persistent cache is required.
 
 - **Git compatibility.** Sap [delegates unsupported checkouts to Git](#when-sap-uses-git). When Sap handles the checkout itself, it omits the initial reset reflog entry and `ORIG_HEAD`.
-- **Directory cloning.** Apple’s `clonefile(2)` manual discourages directory cloning. Sap limits it to checked flat directories, clones individual files when a directory is ineligible and abandons the stage if the copied directory fails validation. Set `SAP_NO_BULK=1` to disable directory cloning and bypass the pool.
 - **Dedupe after Git.** The kernel checks every shared range byte for byte before it shares it. Sap uses `FIDEDUPERANGE` only after a Git fallback on Linux, and `SAP_NO_DEDUPE=1` turns it off.
-- **Blob verification.** CommonCrypto calculates standard Git blob IDs for SHA-1 and SHA-256 repositories. It lacks Git’s optional SHA1DC collision detection. Set `SAP_NO_CLONE=1` to let Git handle the entire checkout.
+- **Blob verification.** Blood’s `std.crypto` calculates standard Git blob IDs for SHA-1 and SHA-256 repositories. It lacks Git’s optional SHA1DC collision detection. Set `SAP_NO_CLONE=1` to let Git handle the entire checkout.
 
 ### If creation stops
 
@@ -122,12 +121,11 @@ Before registration, Sap can discard its staging directory and let Git take over
 SAP_TRACE=1 git sap new -b demo          # pool hit, refill PID, clone count or Git fallback
 SAP_PROFILE=1 git sap new -b timings     # elapsed microseconds per foreground phase
 SAP_NO_POOL=1 git sap new -b fresh       # do all preparation in the foreground
-SAP_NO_BULK=1 git sap new -b files       # clone files individually
 SAP_NO_CLONE=1 git sap new -b plain      # use Git for the entire checkout
 SAP_NO_DEDUPE=1 SAP_TRACE=1 git sap new --detach ../plain-git  # Git writes everything, no sharing
 ```
 
-The [timer](../src/profile.blood) uses a monotonic clock and writes to stderr. `plan` includes directory clones. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
+The [timer](../src/profile.blood) uses a monotonic clock and writes to stderr. The worker times overlap and are already included in `workers`. To compare elapsed time, use the phase totals.
 
 Sap uses Blood’s pool width, which defaults to one worker per available logical CPU. It starts at most one file worker per eligible file. Set `BLOOD_THREADS=4` before `git sap new` or the [local benchmark](benchmark.md#run-the-local-benchmark) to override the width. Background refills still use at most two workers.
 

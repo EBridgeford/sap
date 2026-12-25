@@ -78,120 +78,111 @@ priv fn check_destination(path: str, inferred: bool)
 }
 
 // With only a path, Git infers a branch name from the destination.
-priv enum Start { InferBranch, Head, Revision(str) }
+@derive(Copy)
+priv enum Start { InferBranch, Head, Revision(view str) }
 priv struct Request { path: str, start: Start }
 
 // Keep the original argument vector for Git. Only recognize forms whose
 // checkout we can predict before the destination is registered.
-priv fn request(args: Vec<str>) -> Option<Request> {
-    if args.is_empty() { return .None }
-    let index: u64 = match args[0] {
+priv fn request(args: Vec<str>) -> Option<Request> from { args } {
+    let index: u64 = match args.get_view(0)? {
         "-b" => 2,
         "-d" | "--detach" => 1,
         _ => 0,
     }
-    if args.len() < index + 1 || args.len() > index + 2 { return .None }
+    let path = args.get_view(index)?
+    if args.len() > index + 2 || path.is_empty() || path.starts_with("-") { return .None }
     if index == 2 && (args[1].is_empty() || args[1].starts_with("-")) { return .None }
-    if args[index].is_empty() || args[index].starts_with("-") { return .None }
-    let start: Start = if args.len() == index + 1 {
-        if index == 0 { .InferBranch } else { .Head }
-    } else {
-        let rev: view str = args[index + 1]
+    let start: Start = match args.get_view(index + 1) {
+        .None if index == 0 => .InferBranch,
+        .None | .Some("HEAD") => .Head,
         // `@` can name a local branch even though rev-parse treats it as HEAD.
-        if rev.is_empty() || rev.starts_with("-") || rev == "@" || rev.starts_with(":") { return .None }
-        if rev == "HEAD" { .Head } else { .Revision(rev.to_owned()) }
+        .Some("" | "@") => return .None,
+        .Some(rev) if rev.starts_with("-") || rev.starts_with(":") => return .None,
+        .Some(rev) => .Revision(rev),
     }
-    .Some(Request { path: args[index].clone(), start })
+    .Some(Request { path: path.to_owned(), start })
 }
 
-// Strip only Sap's option. After `--` even "--include" is a Git operand.
-priv fn split_includes(words: Vec<str>) -> (Vec<str>, Vec<str>) fails { Problem } {
-    let args: Vec<str> = []
-    let dirs: Vec<str> = []
-    let i: u64 = 1
-    while i < words.len() {
-        let word: view str = words[i]
-        i += 1
-        if word == "--" {
-            args.append_cloned(words.slice(i - 1, words.len()))
-            break
-        }
-        if (word == "--reason" || word == "-b" || word == "-B") && i < words.len() {
-            args.push(word.to_owned())
-            args.push(words[i].clone())
-            i += 1
-            continue
-        }
-        let dir = if word == "--include" {
-            if i == words.len() { fail Problem { why: "--include needs an ignored directory" } }
-            i += 1
-            words[i - 1].clone()
-        } else if word.starts_with("--include=") {
-            word[10..word.len()].clone()
-        } else {
-            args.push(word.to_owned())
-            continue
-        }
-        if dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
-        if !safe_path(dir) || dir.starts_with("-") || dir.starts_with(":") {
-            fail Problem { why: "--include needs a literal repository-relative directory: '$dir'" }
-        }
-        for other in dirs {
-            if dir == other || dir.starts_with("$other/") || other.starts_with("$dir/") {
-                fail Problem { why: "overlapping --include directories: $dir and $other" }
-            }
-        }
-        dirs.push(move dir)
+priv fn add_include(mut dirs: Vec<str>, move path: str) fails { Problem } {
+    let dir = path.strip_suffix("/") ?? move path
+    if !safe_path(dir) || dir.starts_with("-") || dir.starts_with(":") {
+        fail Problem { why: "--include needs a literal repository-relative directory: '$dir'" }
     }
+    for other in dirs {
+        if dir == other || dir.starts_with("$other/") || other.starts_with("$dir/") {
+            fail Problem { why: "overlapping --include directories: $dir and $other" }
+        }
+    }
+    dirs.push(move dir)
+}
+
+@derive(Copy)
+priv enum ArgMode { Options, GitValue, IncludeValue, Literal }
+
+// Strip only Sap's option. After `--` even "--include" is a Git operand.
+priv fn split_includes(move words: Vec<str>) -> (Vec<str>, Vec<str>) fails { Problem } {
+    let args: Vec<str> = Vec.with_capacity(words.len())
+    let dirs: Vec<str> = []
+    let mode: ArgMode = .Options
+    for word in move words {
+        match (mode, word) {
+            (.Literal, _) => args.push(move word),
+            (.GitValue, _) => { args.push(move word); mode = .Options },
+            (.IncludeValue, _) => { add_include(mut dirs, move word)?; mode = .Options },
+            (.Options, "--") => { args.push(move word); mode = .Literal },
+            (.Options, "--reason" | "-b" | "-B") => { args.push(move word); mode = .GitValue },
+            (.Options, "--include") => mode = .IncludeValue,
+            (.Options, _) => match try word.strip_prefix("--include=") {
+                .Ok(dir) => add_include(mut dirs, move dir)?,
+                .Err(_) => args.push(move word),
+            },
+        }
+    }
+    if mode is .IncludeValue { fail Problem { why: "--include needs an ignored directory" } }
     (args, dirs)
 }
 
 priv fn run() -> u8 needs { Checkout }
     fails { std.sys.IoError, Problem } {
     let words: Vec<str> = []
-    for arg in move std.os.args_bytes() {
+    while std.os.arg_bytes(words.len()) is .Some(arg) {
         words.push(arg.into_str() catch {
             std.Malformed { .. } => fail Problem { why: "arguments must be UTF-8" },
         })
     }
-    if words.is_empty() || words[0] == "-h" || words[0] == "--help" || words[0] == "help" {
-        std.sys.Stdio.write_out(HELP)?
-        return 0
-    }
-    let (args, dirs) = if words[0] == "new" || words[0] == "add" {
-        split_includes(words)?
-    } else { (words.slice(1, words.len()), Vec.new<str>()) }
-    match words[0] {
-        "__notify" if args.len() == 1 => {
-            replenish(args[0])
-            return 0
+    let action = words.try_remove(0) ?? "help"
+    match (action, words.len()) {
+        ("-h" | "--help" | "help", _) => {
+            std.sys.Stdio.write_out(HELP)?
+            0
         },
-        "__refill" if args.len() == 1 => return refill(args[0])?,
-        "warm" | "cool" => {
-            if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
-                std.sys.Stdio.write_out(HELP)?
-                return 0
-            }
-            // The spare checks depend on APFS directory link counts, which
-            // btrfs does not maintain (directories always report 1).
-            if words[0] == "warm" { fail Problem { why: "prewarming is not supported on Linux yet" } }
-            if words[0] == "cool" && args.is_empty() { return cool()? }
-            fail Problem { why: "usage: git sap warm <branch> | git sap cool" }
+        ("new" | "add", _) => add(move words)?,
+        ("list" | "remove", _) => worktree(action, words, false)?,
+        ("__notify", 1) => {
+            replenish(words[0])
+            0
         },
-        "list" | "remove" => return worktree(words[0], args, false)?,
-        "dedupe" => {
-            if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
-                std.sys.Stdio.write_out(HELP)?
-                return 0
-            }
-            return dedupe_command(args)?
+        ("__refill", 1) => refill(words[0])?,
+        ("warm" | "cool" | "dedupe", 1) if words[0] == "-h" || words[0] == "--help" => {
+            std.sys.Stdio.write_out(HELP)?
+            0
         },
-        "new" | "add" => {},
+        // The spare checks depend on APFS directory link counts, which
+        // btrfs does not maintain (directories always report 1).
+        ("warm", _) => fail Problem { why: "prewarming is not supported on Linux yet" },
+        ("cool", 0) => cool()?,
+        ("cool", _) => fail Problem { why: "usage: git sap warm <branch> | git sap cool" },
+        ("dedupe", _) => dedupe_command(words)?,
         _ => {
-            std.sys.Stdio.eprintln("sap: unknown command '${words[0]}'. Try git sap -h.")
-            return 2
+            std.sys.Stdio.eprintln("sap: unknown command '$action'. Try git sap -h.")
+            2
         },
     }
+}
+
+priv fn add(move words: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError, Problem } {
+    let (args, dirs) = split_includes(move words)?
     if args.is_empty() {
         std.sys.Stdio.eprintln(HELP)
         return 129

@@ -1,6 +1,10 @@
 namespace sap
 
 test "recognize checkout forms and preserve explicit revisions" {
+    assert request([]).is_none()
+    assert request(["--detach"]).is_none()
+    assert request(["-b", "-invalid", "../wt"]).is_none()
+    assert request(["../wt", "HEAD", "extra"]).is_none()
     assert request(["-b", "feature/auth", "../wt", "origin/main"]) is .Some(Request {
         path: "../wt", start: .Revision("origin/main"),
     })
@@ -9,6 +13,8 @@ test "recognize checkout forms and preserve explicit revisions" {
     assert request(["../wt", "HEAD"]) is .Some(Request { start: .Head, .. })
     assert request(["../wt"]) is .Some(Request { start: .InferBranch, .. })
     assert request(["../wt", "HEAD~1"]) is .Some(Request { start: .Revision("HEAD~1"), .. })
+    let args: Vec<str> = ["--detach", "../wt", "origin/a-long-starting-revision-with-λ"]
+    assert request(args) is .Some(Request { start: .Revision(rev), .. }) && rev == args[2]
     for rev in ["", "-", "@", ":/subject", "--no-checkout"] {
         assert request(["../wt", rev.clone()]).is_none()
     }
@@ -25,21 +31,30 @@ test "recognize checkout forms and preserve explicit revisions" {
 }
 
 test "strip repeated include options, preserving Git operands" {
-    let (args, dirs) = split_includes(["new", "--include", "web/cache/", "-b", "demo", "--include=other dir"])?
+    let (args, dirs) = split_includes(["--include", "web/cache/", "-b", "demo", "--include=other dir"])?
     assert args == ["-b", "demo"]
     assert dirs == ["web/cache", "other dir"]
-    let (literal, none) = split_includes(["add", "--", "--include", "HEAD"])?
+    let (literal, none) = split_includes(["--", "--include", "HEAD"])?
     assert literal == ["--", "--include", "HEAD"]
     assert none.is_empty()
-    let (lock, empty) = split_includes(["new", "--lock", "--reason", "--include", "../wt"])?
+    let (lock, empty) = split_includes(["--lock", "--reason", "--include", "../wt"])?
     assert lock == ["--lock", "--reason", "--include", "../wt"]
     assert empty.is_empty()
-    assert (try split_includes(["new", "--include"])).is_err()
+    for flag in ["-b", "-B", "--reason"] {
+        let (git_args, selected) = split_includes([
+            flag.clone(), "--", "--include=cache/", "--", "--include=literal", "--include",
+        ])?
+        assert git_args == [flag.clone(), "--", "--", "--include=literal", "--include"]
+        assert selected == ["cache"]
+    }
+    assert (try split_includes(["--include"])).is_err()
+    assert (try split_includes(["--include="])).is_err()
+    assert (try split_includes(["--include=cache//"])).is_err()
     for bad in ["", "/", "/tmp", ".", "../src", "dir//a", "foo/.GIT/bar", ":!", "--detach"] {
-        assert (try split_includes(["new", "--include", bad.clone()])).is_err()
+        assert (try split_includes(["--include", bad.clone()])).is_err()
     }
     for other in ["cache", "cache/lib", "cache/lib/sub"] {
-        assert (try split_includes(["new", "--include=cache/lib", "--include", other.clone()])).is_err()
+        assert (try split_includes(["--include=cache/lib", "--include", other.clone()])).is_err()
     }
 }
 
@@ -76,6 +91,25 @@ test "include detects file edits and directory additions after copying" {
     }
 }
 
+test "v2 index bounds the entry count before allocating for either object format" {
+    // One-byte names give padded entries of 64 bytes (SHA-1) or 80 (SHA-256).
+    for (width, padded) in [(20u64, 64u64), (32, 80)] {
+        let data: [u8; 124] = [0; 124]
+        std.bytes.store_u32_be_slice(mut data, 0, 0x44495243)
+        std.bytes.store_u32_be_slice(mut data, 4, 2)
+        assert inventory(data[..12 + width], width)?.is_empty()
+        std.bytes.store_u32_be_slice(mut data, 8, 1)
+        std.bytes.store_u32_be_slice(mut data, 36, 0o100644)
+        let start = 12 + 42 + width
+        data[start - 1] = 1
+        data[start] = 'a'
+        let size = 12 + padded + width
+        assert inventory(data[..size], width)?[0].path == "a"
+        std.bytes.store_u32_be_slice(mut data, 8, 0xffffffff)
+        assert (try inventory(data[..size], width)).is_err()
+    }
+}
+
 test "v2 index keeps embedded tabs and newlines" {
     let data: [u8; 104] = [0; 104]
     std.bytes.store_u32_be_slice(mut data, 0, 0x44495243)
@@ -98,6 +132,10 @@ test "v2 index keeps embedded tabs and newlines" {
     assert (try inventory(data, 20)).is_err()
 }
 
+// Keep the budget off the production function so it can still be inlined.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_path_budget(path: str) -> bool { safe_path(path) }
+
 test "path check rejects traversal at every component" (seed: u64) {
     let prefix = "dir-$seed"
     for bad in ["", ".", "..", ".Git", ".git"] {
@@ -106,7 +144,26 @@ test "path check rejects traversal at every component" (seed: u64) {
         assert !safe_path("$prefix/$bad")
     }
     assert safe_path("$prefix/.gitignore")
-    assert safe_path("$prefix/..notes")
+    assert check_path_budget("$prefix/..notes")
+    assert check_path_budget("nested/long-component-spanning-more-than-24-bytes/λ")
+    assert !check_path_budget("nested/long-component-spanning-more-than-24-bytes/.GiT")
+}
+
+test "path scanning agrees with checking each split component" (seed: u64, mut t: std.Tape) {
+    let parts = ["", ".", "..", ".Git", ".gIT", ".gitignore", ".git ", "git", "a\\b", "λ", "文", "a\nb", "a/b"]
+    let path = ""
+    let count = t.pick(16) + 1
+    for i in 0..count {
+        if i != 0 { path.push("/") }
+        path.push(parts[t.pick(parts.len())])
+    }
+    let valid = true
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
+            valid = false
+        }
+    }
+    assert check_path_budget(path) == valid
 }
 
 test "only unconverted text can share after a raw comparison" {
@@ -116,22 +173,98 @@ test "only unconverted text can share after a raw comparison" {
     assert !p.text.contains("c")
     assert (try conversions("x\0filter\0lfs\0")).is_err()
     assert (try conversions("x\0eol\0")).is_err()
-    assert (try check_config("core.autocrlf\ntrue\0")).is_err()
-    assert (try check_config("core.sparsecheckout\ntrue\0")).is_err()
-    assert check_config("core.autocrlf\nfalse\0")?.command.is_empty()
+    assert (try conversions("x\0eol\0lf")).is_err()
+}
+
+test "checkout settings require a recognized key and a single supported value" {
+    for key in ["core.autocrlf", "core.sparsecheckout", "worktree.guessremote"] {
+        assert check_config("$key\nFALSE\0")? is .Available
+        for value in ["", "\ntrue", "\nfalse\ntrue"] {
+            assert (try check_config("$key$value\0")).is_err()
+        }
+    }
+    assert check_config("core.eol\nlf\0core.eol\nnative\0")? is .Available
+    assert (try check_config("core.eol\ncrlf\0")).is_err()
+    assert (try check_config("core.hookspath\nfalse\0")).is_err()
+}
+
+test "attribute paths outlive the NUL-delimited Git response" {
+    let path = "nested/long name with a newline\nand λ"
+    let attrs = ""
+    for i in 0..16 {
+        attrs.push("$path/$i\0text\0auto\0$path/$i\0eol\0lf\0$path/$i\0ident\0set\0")
+    }
+    let policy = conversions(attrs)?
+    attrs.clear()
+    assert policy.text.len() == 16 && policy.checkout.len() == 16
+    for i in 0..16 {
+        assert policy.text.contains("$path/$i")
+        assert policy.checkout.contains("$path/$i")
+    }
 }
 
 test "only a configured Sap ref hook can enable prewarming" {
-    assert check_config("hook.other.event\nreference-transaction\0")?.command.is_empty()
-    assert check_config("hook.sap-prewarm.command\ncmd\0")?.command.is_empty()
-    assert check_config(hook_records("cmd"))?.command == "cmd"
-    assert !check_config("core.symlinks\nfalse\0")?.allowed
+    let event = "hook.sap-prewarm.event\nreference-transaction\0"
+    let config = hook_records("cmd")
+    assert check_config("hook.other.event\nreference-transaction\0")? is .Available
+    assert check_config("hook.sap-prewarm.command\ncmd\0")? is .Available
+    assert check_config(event)? is .Available
+    assert check_config(hook_records(""))? is .Available
+    assert check_config(hook_records("two\nlines"))? is .Available
+    assert check_config("${config}hook.sap-prewarm.command\0")? is .Available
+    assert check_config(config)? is .Configured("cmd")
+    assert check_config("${event}hook.sap-prewarm.command\ncmd\0")? is .Configured("cmd")
+    for key in ["core.symlinks", "hook.sap-prewarm.enabled"] {
+        assert check_config("$key\nfalse\0$config")? is .Disabled
+        assert check_config("$config$key\nfalse\0")? is .Disabled
+        assert check_config("$key\nfalse\0$config$key\nTRUE\0")? is .Configured("cmd")
+    }
     assert (try check_config("hook.other.event\npost-checkout\0")).is_err()
+}
+
+test "one Git line preserves spaces and requires exactly one trailing newline" {
+    assert one_line("  /a long directory name/λ  \n")? == "  /a long directory name/λ  "
+    for bad in ["", "\n", "no newline", "first\nsecond\n", "a\n\n"] {
+        assert (try one_line(bad)).is_err()
+    }
+}
+
+test "capture rejects malformed Git output but keeps readable diagnostics" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", r#"printf 'path\377'"#]
+        let rejected = try {
+            let _ = capture(cmd)?
+            false
+        } catch {
+            Problem { why } => why == "non-UTF-8 Git output",
+            _ => ?,
+        }
+        assert rejected
+        assert decode_lossy([0x61, 0xff, 0x62]) == "a�b"
+    }
+}
+
+test "a closed input pipe propagates the write error and leaves later children usable" {
+    provide { std.sys.Host } {
+        // More than a pipe can hold, even if the parent writes first. Found
+        // on PATH: NixOS has no /usr/bin/true or /bin/cat.
+        let input = Vec.filled(1024 * 1024, 0u8)
+        let broken = try {
+            let _ = feed(std.sys.command("true"), input)?
+            false
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => true,
+            _ => ?,
+        }
+        assert broken
+        assert feed(std.sys.command("cat"), "a\0b\n")? == "a\0b\n"
+    }
 }
 
 test "private Git commands never use the source index" {
     let stage = Stage {
-        dir: "/tmp/s", outer: "", tree: "/tmp/s/tree", index: "/tmp/s/index", admin: "/r/.git",
+        dir: "/tmp/s", outer: .None, tree: "/tmp/s/tree", index: "/tmp/s/index", admin: "/r/.git",
         env: ["GIT_INDEX_FILE=/tmp/s/index"],
     }
     let cmd = staged(stage, ["read-tree", "HEAD"])
@@ -147,24 +280,47 @@ test "Git blob IDs include the header and exact byte length" {
         let tmp = std.r#test.TempDir.with_prefix("sap-blob-")?
         defer tmp.close()?
         let file = tmp.join("blob")?
-        std.sys.write_text(file, "sap\n")?
+        // git hash-object --stdin in SHA-1 and SHA-256 repositories.
         let sha1 = std.enc.hex_decode_vec("61ccb2e7afc7806ac0bf549d9474f6a7d50b9b48")?
         let sha256 = std.enc.hex_decode_vec("1d41e407b998e25ee3a9f93ab297330fa72e3fb52aa2170b3c07be6261ab293a")?
         let buf = std.bytes.Bytes.new()
-        for id in [sha1.clone(), sha256] {
+        for id in [sha1, sha256] {
+            std.sys.write_text(file, "sap\n")?
             let fd = std.os.open(file, std.os.O_RDONLY, 0)?
             defer std.os.close_quiet(move fd)
             assert verify_blob(fd, 4, id, true, mut buf)? is .Verified
+            std.sys.write_text(file, "Sap\n")?
+            let changed = std.os.open(file, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move changed)
+            assert verify_blob(changed, 4, id, true, mut buf)? is .Mismatch
         }
-        std.sys.write_text(file, "Sap\n")?
-        let changed = std.os.open(file, std.os.O_RDONLY, 0)?
-        defer std.os.close_quiet(move changed)
-        assert verify_blob(changed, 4, sha1, true, mut buf)? is .Mismatch
         std.sys.write_text(file, "")?
-        let empty = std.os.open(file, std.os.O_RDONLY, 0)?
-        defer std.os.close_quiet(move empty)
-        let empty_id = std.enc.hex_decode_vec("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")?
-        assert verify_blob(empty, 0, empty_id, true, mut buf)? is .Verified
+        let empty1 = std.enc.hex_decode_vec("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")?
+        let empty256 = std.enc.hex_decode_vec("473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813")?
+        for id in [empty1, empty256] {
+            let empty = std.os.open(file, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move empty)
+            assert verify_blob(empty, 0, id, true, mut buf)? is .Verified
+        }
+    }
+}
+
+test "blob verification fails on unsupported IDs and incomplete reads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sap-short-")?
+        defer tmp.close()?
+        let file = tmp.join("blob")?
+        std.sys.write_text(file, "short")?
+        let buf = std.bytes.Bytes.new()
+        let oid: [u8; 32] = [0; 32]
+        for width in [20u64, 32] {
+            let fd = std.os.open(file, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            let invalid: Option<Blob> = try verify_blob(fd, 5, oid[..width - 1], false, mut buf)
+            assert invalid.is_none()
+            let short: Option<Blob> = try verify_blob(fd, 6, oid[..width], false, mut buf)
+            assert short.is_none()
+        }
     }
 }
 
@@ -178,13 +334,16 @@ test "keep Git's text check when CR and LF straddle read buffers" {
         buf.push_str("\r\nclean\n")
         let size = buf.len()
         std.sys.Fs.write(file, buf.into_vec())?
-        let oid = std.enc.hex_decode_vec("6972bf4706ba0a27f14443f13b3efda6444fa9e3")?
+        let sha1 = std.enc.hex_decode_vec("6972bf4706ba0a27f14443f13b3efda6444fa9e3")?
+        let sha256 = std.enc.hex_decode_vec("44c76c1004ea9302ead18e4135fe2ffddb6a76689b951c814710489e6cb938c0")?
         let scratch = std.bytes.Bytes.new()
-        for text in [true, false] {
-            let fd = std.os.open(file, std.os.O_RDONLY, 0)?
-            defer std.os.close_quiet(move fd)
-            let blob = verify_blob(fd, size, oid, text, mut scratch)?
-            if text { assert blob is .RefreshText } else { assert blob is .Verified }
+        for oid in [sha1, sha256] {
+            for text in [true, false] {
+                let fd = std.os.open(file, std.os.O_RDONLY, 0)?
+                defer std.os.close_quiet(move fd)
+                let blob = verify_blob(fd, size, oid, text, mut scratch)?
+                if text { assert blob is .RefreshText } else { assert blob is .Verified }
+            }
         }
     }
 }
@@ -210,7 +369,6 @@ test "each planned file is claimed exactly once at every pool width" {
         }
     }
 }
-
 
 test "exclusive publish never replaces a competing file or symlink" {
     provide { std.sys.Host, Linux } {
