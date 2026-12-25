@@ -12,16 +12,33 @@ priv const DEDUPE_SAME: i32 = 0
 priv const DEDUPE_DIFFERS: i32 = 1
 
 @derive(Copy)
-priv struct Tally { shared: u64, bytes: u64, differ: u64, skipped: u64 }
+priv struct Tally { shared: u64 = 0, bytes: u64 = 0, differ: u64 = 0, skipped: u64 = 0 }
+
+// How one file ended: every chunk shared, a chunk differed, or never compared.
+@derive(Copy)
+priv enum Sharing { Shared, Differs, Skipped }
+
+priv fn Tally.count(mut t: Tally, outcome: Sharing) {
+    match outcome {
+        .Shared => t.shared += 1,
+        .Differs => t.differ += 1,
+        .Skipped => t.skipped += 1,
+    }
+}
+
+priv fn Tally.add(mut t: Tally, other: Tally) {
+    t.shared += other.shared
+    t.bytes += other.bytes
+    t.differ += other.differ
+    t.skipped += other.skipped
+}
 
 priv fn summary(t: Tally) -> str {
     "dedupe: ${t.shared} files shared, ${t.bytes} bytes, ${t.differ} differ, ${t.skipped} skipped"
 }
 
 priv fn open_read(path: str) -> Option<std.os.Fd> needs { Linux } {
-    let opened = try open_strict(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)
-    let .Ok(fd) = move opened else { return .None }
-    .Some(fd)
+    (try open_strict(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)).ok()
 }
 
 // Only regular files count. Symlinks and other entries never reach here.
@@ -50,56 +67,35 @@ priv fn share_range(src: std.os.BorrowedFd, dst: std.os.BorrowedFd, at: u64, len
 
 // A file is shared only when every chunk is. A chunk that differs stops the
 // file: the kernel compared the bytes and refused, so nothing changed.
-priv fn share_file(donor: str, dest: str, mut t: Tally) -> Tally needs { Linux, std.os.Libc } {
-    let .Some(src) = open_read(donor) else {
-        t.skipped += 1
-        return t
-    }
+// `bytes` grows by what the kernel shared, even for a file that stops early.
+priv fn share_file(donor: str, dest: str, mut bytes: u64) -> Sharing needs { Linux, std.os.Libc } {
+    let .Some(src) = open_read(donor) else { return .Skipped }
     defer std.os.close_quiet(move src)
-    let .Some(dst) = open_read(dest) else {
-        t.skipped += 1
-        return t
-    }
+    let .Some(dst) = open_read(dest) else { return .Skipped }
     defer std.os.close_quiet(move dst)
-    let .Some(size) = size_of(src.borrow()) else {
-        t.skipped += 1
-        return t
-    }
-    let .Some(other) = size_of(dst.borrow()) else {
-        t.skipped += 1
-        return t
-    }
-    if size == 0 || size != other {
-        t.skipped += 1
-        return t
-    }
+    let .Some(size) = size_of(src.borrow()) else { return .Skipped }
+    if size == 0 || size_of(dst.borrow()) != .Some(size) { return .Skipped }
     let at: u64 = 0
     while at < size {
         let (done, status) = share_range(src.borrow(), dst.borrow(), at, std.num.min(size - at, DEDUPE_MAX))
-        t.bytes += done
-        if status == DEDUPE_DIFFERS {
-            t.differ += 1
-            return t
-        }
-        if status != DEDUPE_SAME || done == 0 {
-            t.skipped += 1
-            return t
-        }
+        bytes += done
+        if status == DEDUPE_DIFFERS { return .Differs }
+        if status != DEDUPE_SAME || done == 0 { return .Skipped }
         at += done
     }
-    t.shared += 1
-    t
+    .Shared
 }
 
 // Workers pull the next path as they finish, as in checkout.blood.
 priv fn share_batch(donor: str, dest: str, paths: Vec<str>, cursor: std.sync.Atomic<u64>)
     -> Tally needs { Linux, std.os.Libc } {
-    let t = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+    let t = Tally {}
     loop {
         let i = cursor.fetch_add(1, .Relaxed)
         if i >= paths.len() { break }
         let path: view str = paths[i]
-        t = share_file("${donor}/${path}", "${dest}/${path}", mut t)
+        let outcome = share_file("$donor/$path", "$dest/$path", mut t.bytes)
+        t.count(outcome)
     }
     t
 }
@@ -110,7 +106,7 @@ priv fn worktree_paths() -> Vec<str> needs { std.sys.Process } fails { Problem, 
     let listing = capture(git(["worktree", "list", "--porcelain", "-z"]))?
     let paths: Vec<str> = []
     for record in listing.split("\0") {
-        if record.starts_with("worktree ") { paths.push(record[9..record.len()].clone()) }
+        if record.starts_with("worktree ") { paths.push(record[9..].clone()) }
     }
     paths
 }
@@ -128,42 +124,30 @@ priv fn dedupe_tree(dest: str, donor: str) -> Tally needs { Checkout } fails { P
     let paths: Vec<str> = []
     for record in listing.split("\0") {
         if record.is_empty() { continue }
-        let bytes: [u8] = record
-        let tab: u64 = record.len()
-        for i in 0..bytes.len() {
-            if bytes[i] == '\t' {
-                tab = i
-                break
-            }
-        }
+        let tab = std.bytes.find_byte(record, 0, record.len(), '\t')
         if tab == record.len() { fail Problem { why: "unexpected Git index listing" } }
-        let header = record[0..tab].clone()
+        let header: view str = record[0..tab]
         if (header.starts_with("100644 ") || header.starts_with("100755 ")) && header.ends_with(" 0") {
-            paths.push(record[tab + 1..record.len()].clone())
+            paths.push(record[tab + 1..].clone())
         }
     }
-    let total = Tally { shared: 0, bytes: 0, differ: 0, skipped: 0 }
+    let total = Tally {}
     if paths.is_empty() { return total }
     let workers = std.num.min(std.tasks.Tasks.width(), 8)
     let jobs = Vec.filled(std.num.min(workers, paths.len()), 0u64)
     let cursor = std.sync.Atomic.new(0u64)
     let results: Vec<Tally> = std.tasks.par_map(jobs.view_of()) { _ =>
-        share_batch(donor.clone(), dest.clone(), paths, cursor)
+        share_batch(donor, dest, paths, cursor)
     }
-    for part in move results {
-        total.shared += part.shared
-        total.bytes += part.bytes
-        total.differ += part.differ
-        total.skipped += part.skipped
-    }
+    for part in results { total.add(part) }
     total
 }
 
 // `git sap dedupe [<worktree> [<donor>]]`
 priv fn dedupe_command(args: Vec<str>) -> u8 needs { Checkout } fails { Problem, std.sys.IoError } {
     if args.len() > 2 { fail Problem { why: "usage: git sap dedupe [<worktree> [<donor>]]" } }
-    let target = inspect(if args.is_empty() { "." } else { args[0].clone() })?
-    let donor = if args.len() == 2 { inspect(args[1].clone())?.root } else { main_worktree()? }
+    let target = inspect(if args.is_empty() { "." } else { args[0] })?
+    let donor = if args.len() == 2 { inspect(args[1])?.root } else { main_worktree()? }
     if donor == target.root { fail Problem { why: "donor and worktree are the same checkout; name a donor" } }
     let stats = dedupe_tree(target.root, donor)?
     std.sys.Stdio.eprintln("sap: ${summary(stats)}")
@@ -184,15 +168,13 @@ priv fn share_added(before: Vec<str>) needs { Checkout } {
     try {
         let seen: Set<str> = Set.new()
         for path in before { let _ = seen.insert(path.clone()) }
-        let added: Vec<str> = []
-        for path in worktree_paths()? {
-            if !seen.contains(path.clone()) { added.push(path.clone()) }
-        }
+        let after = worktree_paths()?
+        let added = [path.clone() for path in after if !seen.contains(path)]
         if added.len() != 1 {
             trace("dedupe skipped: ${added.len()} new worktrees")
         } else {
             let donor = inspect(".")?.root
-            trace(summary(dedupe_tree(added[0].clone(), donor)?))
+            trace(summary(dedupe_tree(added[0], donor)?))
         }
     } catch {
         Problem { why } => std.sys.Stdio.eprintln("sap: dedupe skipped: $why"),

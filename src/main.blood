@@ -222,14 +222,9 @@ priv fn run() -> u8 needs { Checkout }
 // Git writes every file on this path. Afterwards, share the new checkout's
 // unchanged files with the worktree this command ran from.
 priv fn delegate(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
-    let before: Option<Vec<str>> = if enabled("SAP_NO_DEDUPE") { Option.None } else { known_worktrees() }
+    let before: Option<Vec<str>> = if enabled("SAP_NO_DEDUPE") { .None } else { known_worktrees() }
     let status = worktree("add", args, false)?
-    if status == 0 {
-        match move before {
-            .Some(paths) => share_added(paths),
-            .None => {},
-        }
-    }
+    if status == 0 && before is .Some(paths) { share_added(paths) }
     status
 }
 

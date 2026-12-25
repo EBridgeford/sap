@@ -43,13 +43,13 @@ priv fn open_strict(path: str, flags: i32, mode: u64) -> std.os.Fd needs { Linux
 // Git. A failed reflink (EXDEV, EOPNOTSUPP) abandons the fast path.
 priv fn clone_file(from: str, to: str)
     -> bool needs { Linux, std.os.Libc } fails { Problem } {
-    let opened = try open_strict(from, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)
-    let .Ok(fd) = move opened else { return false }
+    let fd = open_strict(from, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch { std.os.Errno { .. } => return false }
     defer std.os.close_quiet(move fd)
     let stat = fd.fstat() catch { std.os.Errno { .. } => return false }
     if !(std.sys.stat_meta(stat).kind is .File) { return false }
-    let made = try open_strict(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)
-    let .Ok(out) = move made else { fail Problem { why: "cannot create clone: $to" } }
+    let out = open_strict(to, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600) catch {
+        std.os.Errno { .. } => fail Problem { why: "cannot create clone: $to" },
+    }
     defer std.os.close_quiet(move out)
     let _ = Linux.clone_range(out.borrow().raw_fd(), FICLONE, fd.borrow().raw_fd()) catch {
         std.os.Errno { code } => {

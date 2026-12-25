@@ -19,7 +19,7 @@ priv fn extent(path: str) -> Extent needs { LinuxFs, std.os.Libc } fails { Fault
     }
     defer std.os.close_quiet(move fd)
     let arg: [u8; 88] = [0; 88]
-    std.bytes.store_u64_le_slice(mut arg, 8, 0xFFFF_FFFF_FFFF_FFFF)
+    std.bytes.store_u64_le_slice(mut arg, 8, std.u64.MAX)
     std.bytes.store_u32_le_slice(mut arg, 16, FIEMAP_FLAG_SYNC)
     std.bytes.store_u32_le_slice(mut arg, 24, 1)
     let _ = LinuxFs.fiemap(fd.borrow().raw_fd(), FS_IOC_FIEMAP, mut arg) catch {
