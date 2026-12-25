@@ -658,8 +658,12 @@ fi''')
         (self.repo / "later").write_text("later")
         self.commit()
         result = self.git("sap", "new", "--detach", "../old", "HEAD~1")
-        self.assertIn(b"git worktree add", result.stderr)
+        self.assertIn(b"reflink:", result.stderr)
         self.assertFalse((self.base / "old/later").exists())
+        self.assertEqual(
+            self.git("rev-parse", "HEAD", cwd=self.base / "old").stdout,
+            self.git("rev-parse", "HEAD~1").stdout,
+        )
         hook = self.repo / ".git/hooks/post-checkout"
         hook.write_text('#!/bin/sh\nprintf "%s" "$3" >> hook-ran\n')
         hook.chmod(0o755)

@@ -14,7 +14,9 @@ git sap — Copy-on-write Git worktrees for Linux (btrfs, XFS and other reflink 
   git sap new ../login fix/login  # checks out the existing fix/login branch
 
 For file sharing, use a new path on the same reflink-capable filesystem
-(any btrfs subvolume) and omit the start point or use HEAD. Other revisions go to Git. Removal keeps the branch.
+(any btrfs subvolume). A start point that is a local branch is checked out;
+other start points are resolved to a commit. Forms Sap does not predict
+(--track, --guess-remote, -B, --orphan, ambiguous names) go to Git. Removal keeps the branch.
 Use new or its alias add. See git worktree add -h for all Git options.
 
 Prewarming is off by default. `git sap warm main` prepares a spare now
@@ -70,10 +72,13 @@ priv fn check_destination(path: str, inferred: bool)
 }
 
 // Keep the original argument vector for Git. Only recognize forms whose
-// checkout we can predict before the destination is registered.
+// checkout we can predict before the destination is registered. The start
+// point is resolved later, by start(), before anything is created.
 priv struct Request {
     path: str,
     infer_branch: bool,
+    start: str,
+    existing_branch: bool,
 }
 
 priv fn request(args: Vec<str>) -> Option<Request> {
@@ -87,8 +92,14 @@ priv fn request(args: Vec<str>) -> Option<Request> {
     if index == 2 && (args[1].is_empty() || args[1].starts_with("-")) { return .None }
     if args[index].is_empty() || args[index].starts_with("-") { return .None }
     let implicit = args.len() == index + 1
-    if !implicit && args[index + 1] != "HEAD" { return .None }
-    .Some(Request { path: args[index].clone(), infer_branch: index == 0 && implicit })
+    let start = if implicit { "HEAD" } else { args[index + 1].clone() }
+    if start.is_empty() || start.starts_with("-") { return .None }
+    .Some(Request {
+        path: args[index].clone(),
+        infer_branch: index == 0 && implicit,
+        start: start.clone(),
+        existing_branch: index == 0 && !implicit,
+    })
 }
 
 priv fn run() -> u8 needs { Checkout }
@@ -147,7 +158,7 @@ priv fn run() -> u8 needs { Checkout }
     } else if request(args) is .Some(req) {
         if attempt(req, args)? is .Some(code) { return code }
     } else {
-        trace("git worktree add (options or revision outside the HEAD fast path)")
+        trace("git worktree add (unsupported option or argument form, such as --track, --guess-remote, -B or --orphan)")
     }
     worktree("add", args, false)?
 }
