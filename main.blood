@@ -100,7 +100,9 @@ priv fn request(args: Vec<str>) -> Option<Request> {
         path: args[index].clone(),
         infer_branch: index == 0 && implicit,
         start: start.clone(),
-        existing_branch: index == 0 && !implicit,
+        // `new <path> HEAD` detaches at HEAD, as `git worktree add` does (no
+        // local branch can be named HEAD); other names must be local branches.
+        existing_branch: index == 0 && !implicit && start != "HEAD",
     })
 }
 

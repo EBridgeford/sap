@@ -256,11 +256,11 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
     // allow a second `worktree add` against a possibly registered path.
     let status = registered(repo, commit, stage, dest, args, counts, mut timings) catch {
         Problem { why } => {
-            std.sys.Stdio.eprintln("sap: $why. Inspect $dest and ${stage.dir} before retrying.")
+            std.sys.Stdio.eprintln("sap: $why. Inspect $dest, ${stage.dir} and ${stage.outer} before retrying.")
             1
         },
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $dest and ${stage.dir} before retrying.")
+            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $dest, ${stage.dir} and ${stage.outer} before retrying.")
             1
         },
     }
