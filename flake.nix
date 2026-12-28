@@ -8,7 +8,7 @@
 # The package patches the binary for Nix (no nix-ld needed, in the build sandbox or anywhere) and then rebuilds the
 # std-store from the same release's source with the patched binary, so the two match again.
 {
-  description = "git sap: copy-on-write Git worktrees for Linux (an untested personal fork of rtzll/sap)";
+  description = "git sap: copy-on-write Git worktrees for Linux (a personal fork of rtzll/sap)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
