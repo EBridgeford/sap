@@ -19,19 +19,21 @@
       systems = [ "x86_64-linux" ];
       forAll = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # Keep in step with package.blood's toolchain and package.lock.
-      bloodVersion = "0.0.23";
-      bloodHash = "sha256-Irx7SJZgffwNadq5HbVEFrlDZ7gWRud9EgVPaChm7Jo=";
-      bloodSrcHash = "sha256-C40fsI6Ntp9S4sW0sI/bCtBG4T1dXuRvnLr0YodxAQE=";
+      bloodVersion = "0.0.25";
+      bloodHash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+      # The release's tag commit (v0.0.25), whose std/ the std-store is rebuilt from.
+      bloodRev = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
+      bloodSrcHash = "sha256-2u4qny62ikTgKrgdQzO0ZXVj7nXwHL4GJCtEB6c1bFE=";
       lock = {
-        commit = "f3fc22cb0beab5bef698feaf274a7d472deb61af";
-        blake3 = "7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead";
+        commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
+        blake3 = "aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a";
         # blood.digest("blood.pkg.ws-member.v2", url, commit, "verify"): the workspace-sibling receipt's name.
-        wsReceipt = "19f11f69a568ab01840e625cc97900f22298b0e24bad120eff5dfd1dfc06d0ee";
+        wsReceipt = "0478874960a188d4c18dfd3f301f72afb0a07737c80748628f1a575f47eea8c1";
         # The Git provenance receipts `blood pkg fetch` writes for this lock entry: by ref (.tag-) and by commit
         # (.git-). Each is named by a digest of (url, ref or commit) and holds that digest.
-        tagReceipt = "94a88933855659c1234e245e4ab61333af63822b2b961661908bf9fa860cccea";
-        gitReceipt = "4db5be57d905adcc1fa8f07107457e4a827e2f302dc6301e5fec0b58f2f81116";
-        hash = "sha256-+Sf5QAricZH8F/uYhuwoTU/q/aCc/gWIK5G1hSoBq2I=";
+        tagReceipt = "d08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555";
+        gitReceipt = "df732bdc73568c65c83011d9fffcb3f288c4c04d3be631916d456a9d2367281e";
+        hash = "sha256-Pr7TynkTZY+m/bdPGFwN8P7L6wr0ueW446gxv1EDLUQ=";
       };
     in
     {
@@ -45,7 +47,7 @@
           bloodSrc = pkgs.fetchFromGitHub {
             owner = "anomalyco";
             repo = "blood";
-            rev = lock.commit;
+            rev = bloodRev;
             hash = bloodSrcHash;
           };
           blood = pkgs.stdenv.mkDerivation {
