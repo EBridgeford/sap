@@ -19,21 +19,21 @@
       systems = [ "x86_64-linux" ];
       forAll = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # Keep in step with package.blood's toolchain and package.lock.
-      bloodVersion = "0.0.25";
-      bloodHash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
-      # The release's tag commit (v0.0.25), whose std/ the std-store is rebuilt from.
-      bloodRev = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
-      bloodSrcHash = "sha256-2u4qny62ikTgKrgdQzO0ZXVj7nXwHL4GJCtEB6c1bFE=";
+      bloodVersion = "0.0.26";
+      bloodHash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
+      # The release's tag commit (v0.0.26), whose std/ the std-store is rebuilt from.
+      bloodRev = "5e39bf1df33b6f948a10ad29dc8060682bf0233d";
+      bloodSrcHash = "sha256-HQdj0UvUekbx+k2jWiTTFpbZkV0RNyBfunzKDUxFvcw=";
       lock = {
-        commit = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
-        blake3 = "aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a";
+        commit = "5e39bf1df33b6f948a10ad29dc8060682bf0233d";
+        blake3 = "d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1";
         # blood.digest("blood.pkg.ws-member.v2", url, commit, "verify"): the workspace-sibling receipt's name.
-        wsReceipt = "0478874960a188d4c18dfd3f301f72afb0a07737c80748628f1a575f47eea8c1";
+        wsReceipt = "de5d623d5579a5aa6a0bc675843a45a92d44c1662a6b51d5846668b449edb976";
         # The Git provenance receipts `blood pkg fetch` writes for this lock entry: by ref (.tag-) and by commit
         # (.git-). Each is named by a digest of (url, ref or commit) and holds that digest.
-        tagReceipt = "d08081635eaa9e800df76e4e123f2554cd7fba869c90592e55aeb1e3b10fa555";
-        gitReceipt = "df732bdc73568c65c83011d9fffcb3f288c4c04d3be631916d456a9d2367281e";
-        hash = "sha256-Pr7TynkTZY+m/bdPGFwN8P7L6wr0ueW446gxv1EDLUQ=";
+        tagReceipt = "b626059db06cc72718f4d38b4834e68c821dea62585fa4cea943190d3cb5f660";
+        gitReceipt = "57964b9d553f94470984a1d551d04004787f80b20a3e6734569096e0bfb63f80";
+        hash = "sha256-5iENVycuOIJ0FXMSZ3YqgoVtSP1svfMSUv60p2EoqrU=";
       };
     in
     {
