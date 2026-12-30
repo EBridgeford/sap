@@ -46,7 +46,7 @@ nix build github:EBridgeford/sap        # result/bin/git-sap
 nix flake check                         # build, unit tests and the sandboxable integration tests
 ```
 
-Without Nix, you’ll need Git, Clang, ld.lld and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.26:
+Without Nix, you’ll need Git, Clang, ld.lld and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.27:
 
 ```sh
 blood pkg fetch
